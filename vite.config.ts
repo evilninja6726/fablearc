@@ -30,6 +30,7 @@ import {
   maskScryptPasswordHash,
   SlidingWindowRateLimiter,
 } from './src/security/securityGuards';
+import { WatchPartyHub } from './src/server/watchPartyHub';
 
 let dbInstance: StreamZDatabase | null = null;
 function getDb(): StreamZDatabase {
@@ -39,18 +40,39 @@ function getDb(): StreamZDatabase {
   return dbInstance;
 }
 
-function readJsonBody<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
+function readJsonBody<T = Record<string, unknown>>(
+  req: IncomingMessage,
+  maxBytes = 5 * 1024 * 1024,
+): Promise<T> {
   return new Promise((resolve, reject) => {
     let raw = '';
-    req.on('data', (chunk: Buffer) => {
-      raw += chunk.toString('utf8');
-      if (raw.length > 5 * 1024 * 1024) {
+    let byteCount = 0;
+    let overflowed = false;
+    const onData = (chunk: Buffer) => {
+      byteCount += chunk.byteLength;
+      if (byteCount > maxBytes) {
+        overflowed = true;
+        req.removeListener('data', onData);
+        try {
+          req.destroy();
+        } catch {
+          // ignore
+        }
         reject(new Error('Payload too large'));
+        return;
       }
-    });
+      raw += chunk.toString('utf8');
+    };
+    req.on('data', onData);
     req.on('end', () => {
+      if (overflowed) return;
       try {
-        resolve((raw ? JSON.parse(raw) : {}) as T);
+        const parsed: unknown = raw ? JSON.parse(raw) : {};
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new Error('Invalid JSON object payload'));
+          return;
+        }
+        resolve(parsed as T);
       } catch (err) {
         reject(err);
       }
@@ -1124,14 +1146,44 @@ export function registerStreamzApiMiddlewares(
 ): void {
   const activeDb = () => customDb || getDb();
   const authLimiter = customRateLimiter || new SlidingWindowRateLimiter(5, 60_000);
+  const watchPartyJoinLimiter = new SlidingWindowRateLimiter(12, 60_000);
+  const watchPartyCreateLimiter = new SlidingWindowRateLimiter(10, 60_000);
+  const watchPartyRateLimiter = new SlidingWindowRateLimiter(120, 60_000);
+  const watchPartySseFailLimiter = new SlidingWindowRateLimiter(15, 60_000);
+  const watchPartyHub = new WatchPartyHub();
+  const userIdentityCache = new Map<
+    number,
+    { displayName: string; avatarColor: string; cachedAtMs: number }
+  >();
   const activeUserFfmpegStreams = new Map<number, Set<ChildProcess>>();
+
+  const getCachedUserIdentity = (
+    userId: number,
+  ): { displayName: string; avatarColor: string } => {
+    const now = Date.now();
+    const cached = userIdentityCache.get(userId);
+    if (cached && now - cached.cachedAtMs < 5 * 60_000) {
+      return cached;
+    }
+    const basic = activeDb().getUserBasicProfile(userId);
+    const entry = {
+      displayName: basic?.displayName || `Viewer ${userId}`,
+      avatarColor: basic?.avatarColor || '#E11D48',
+      cachedAtMs: now,
+    };
+    userIdentityCache.set(userId, entry);
+    return entry;
+  };
 
   const resolveUserIdWithCloudSync = async (
     token?: string | null,
   ): Promise<number | null> => {
     if (!token) return null;
-    await activeDb().ensureHydratedFromTursoCloud();
+    // Fast local in-memory sessionCache / WAL check first (0 Turso reads on active sessions & heartbeats!)
     let uid = activeDb().resolveUserIdFromToken(token);
+    if (uid) return uid;
+    await activeDb().ensureHydratedFromTursoCloud();
+    uid = activeDb().resolveUserIdFromToken(token);
     if (uid) return uid;
     await activeDb().ensureHydratedFromTursoCloud(true);
     uid = activeDb().resolveUserIdFromToken(token);
@@ -1174,6 +1226,263 @@ export function registerStreamzApiMiddlewares(
   };
 
   // 0. Commercial-Grade SQLite WAL User Auth, Password Change & Admin RBAC Endpoints
+  // Ephemeral In-Memory Watch Party Real-Time SSE + Action Endpoints (0 DB writes, 0 video bytes)
+  middlewares.use('/api/watch-party/events', async (req, res) => {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { error: 'Method not allowed' });
+      return;
+    }
+    const sseFailKey = `wp-sse:${getClientIp(req)}`;
+    const sseRate = watchPartySseFailLimiter.check(sseFailKey);
+    if (!sseRate.allowed) {
+      sendJson(
+        res,
+        429,
+        { error: `Too many connection attempts. Retry in ${sseRate.retryAfterSec}s.` },
+        { 'Retry-After': String(sseRate.retryAfterSec) },
+      );
+      return;
+    }
+    try {
+      const urlObj = new URL(req.url || '', 'http://localhost');
+      const code = urlObj.searchParams.get('code') || '';
+      const ticket = urlObj.searchParams.get('ticket') || '';
+
+      const { detach } = watchPartyHub.attachSseClient({
+        code,
+        ticket,
+        res,
+      });
+
+      const pingTimer = setInterval(() => {
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.write(': ping\n\n');
+          } catch {
+            // Cleaned up below
+          }
+        }
+      }, 20_000);
+      pingTimer.unref?.();
+
+      const cleanup = () => {
+        clearInterval(pingTimer);
+        detach();
+      };
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      res.on('finish', cleanup);
+      res.on('error', cleanup);
+    } catch (err) {
+      watchPartySseFailLimiter.recordFailure(sseFailKey);
+      if (!res.headersSent) {
+        // Return uniform 401 for missing room or invalid ticket (no room-existence oracle)
+        sendJson(res, 401, {
+          error: 'Unauthorized Watch Party event stream.',
+        });
+      } else if (!res.writableEnded) {
+        try {
+          res.write(
+            `event: party-error\ndata: ${JSON.stringify({
+              error: err instanceof Error ? err.message : 'Watch Party ended',
+            })}\n\n`,
+          );
+          res.end();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  middlewares.use('/api/watch-party', async (req, res) => {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'Method not allowed' });
+      return;
+    }
+    const token = extractBearerToken(req);
+    const userId = await resolveUserIdWithCloudSync(token);
+    if (!userId) {
+      sendJson(res, 401, { error: 'Please sign in to use Watch Party.' });
+      return;
+    }
+
+    try {
+      const body = await readJsonBody<{
+        action?: unknown;
+        code?: string;
+        viewerKey?: string;
+        media?: unknown;
+        episode?: unknown;
+        preferredProviderCategory?: string;
+        preferredStreamName?: string;
+        positionSec?: number;
+        isPlaying?: boolean;
+        playbackSpeed?: number;
+        event?: string;
+        viewerStatus?: string;
+        controlMode?: string;
+        text?: string;
+        emoji?: string;
+      }>(req, 64 * 1024);
+
+      const action =
+        typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+      const identity = getCachedUserIdentity(userId);
+
+      if (action === 'create') {
+        const createKey = `wp-create:${userId}`;
+        const createCheck = watchPartyCreateLimiter.check(createKey);
+        if (!createCheck.allowed) {
+          sendJson(
+            res,
+            429,
+            {
+              error: `Too many rooms created recently. Please wait ${createCheck.retryAfterSec}s.`,
+            },
+            { 'Retry-After': String(createCheck.retryAfterSec) },
+          );
+          return;
+        }
+        watchPartyCreateLimiter.recordFailure(createKey);
+        const created = watchPartyHub.createRoom({
+          userId,
+          displayName: identity.displayName,
+          avatarColor: identity.avatarColor,
+          clientViewerKey: body.viewerKey,
+          media: body.media,
+          episode: body.episode,
+          preferredProviderCategory: body.preferredProviderCategory,
+          preferredStreamName: body.preferredStreamName,
+          positionSec: body.positionSec,
+          isPlaying: body.isPlaying,
+          playbackSpeed: body.playbackSpeed,
+        });
+        sendJson(res, 200, created);
+        return;
+      }
+
+      if (action === 'join') {
+        const joinRateKey = `wp-join:${getClientIp(req)}:${userId}`;
+        const rateCheck = watchPartyJoinLimiter.check(joinRateKey);
+        if (!rateCheck.allowed) {
+          sendJson(
+            res,
+            429,
+            {
+              error: `Too many invalid room code attempts. Try again in ${rateCheck.retryAfterSec}s.`,
+            },
+            { 'Retry-After': String(rateCheck.retryAfterSec) },
+          );
+          return;
+        }
+        try {
+          const joined = watchPartyHub.joinRoom({
+            code: body.code,
+            userId,
+            displayName: identity.displayName,
+            avatarColor: identity.avatarColor,
+            clientViewerKey: body.viewerKey,
+          });
+          sendJson(res, 200, joined);
+          return;
+        } catch (joinErr) {
+          watchPartyJoinLimiter.recordFailure(joinRateKey);
+          throw joinErr;
+        }
+      }
+
+      if (action === 'leave') {
+        const left = watchPartyHub.leaveRoom({
+          code: body.code,
+          userId,
+          clientViewerKey: body.viewerKey,
+        });
+        sendJson(res, 200, left);
+        return;
+      }
+
+      // Per-user rate limit on room actions (`sync`, `control-mode`, `chat`, `reaction`)
+      const opKey = `wp-op:${userId}`;
+      const opCheck = watchPartyRateLimiter.check(opKey);
+      if (!opCheck.allowed) {
+        sendJson(
+          res,
+          429,
+          { error: `Too many Watch Party updates. Retry in ${opCheck.retryAfterSec}s.` },
+          { 'Retry-After': String(opCheck.retryAfterSec) },
+        );
+        return;
+      }
+      watchPartyRateLimiter.recordFailure(opKey);
+
+      if (action === 'sync') {
+        const snapshot = watchPartyHub.syncRoomState({
+          code: body.code,
+          userId,
+          clientViewerKey: body.viewerKey,
+          event: body.event,
+          positionSec: body.positionSec,
+          isPlaying: body.isPlaying,
+          playbackSpeed: body.playbackSpeed,
+          episode: body.episode,
+          media: body.media,
+          preferredProviderCategory: body.preferredProviderCategory,
+          preferredStreamName: body.preferredStreamName,
+          viewerStatus: body.viewerStatus,
+        });
+        sendJson(res, 200, { room: snapshot });
+        return;
+      }
+
+      if (action === 'control-mode') {
+        const snapshot = watchPartyHub.setControlMode({
+          code: body.code,
+          userId,
+          clientViewerKey: body.viewerKey,
+          controlMode: body.controlMode,
+        });
+        sendJson(res, 200, { room: snapshot });
+        return;
+      }
+
+      if (action === 'chat') {
+        const message = watchPartyHub.sendChatMessage({
+          code: body.code,
+          userId,
+          clientViewerKey: body.viewerKey,
+          text: body.text,
+        });
+        sendJson(res, 200, { message });
+        return;
+      }
+
+      if (action === 'reaction') {
+        const reaction = watchPartyHub.sendReaction({
+          code: body.code,
+          userId,
+          clientViewerKey: body.viewerKey,
+          emoji: body.emoji,
+        });
+        sendJson(res, 200, { reaction });
+        return;
+      }
+
+      sendJson(res, 400, { error: 'Unsupported Watch Party action.' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Watch Party request failed.';
+      const status = msg.startsWith('Forbidden:')
+        ? 403
+        : msg.includes('capacity')
+          ? 503
+          : msg.includes('Payload too large')
+            ? 413
+            : msg.includes('not found')
+              ? 404
+              : 400;
+      sendJson(res, status, { error: msg });
+    }
+  });
   middlewares.use('/api/auth/register', async (req, res) => {
     if (req.method !== 'POST') {
       sendJson(res, 405, { error: 'Method not allowed' });
@@ -1321,6 +1630,10 @@ export function registerStreamzApiMiddlewares(
           avatarColor: body.avatarColor,
           newPassword: body.newPassword,
         });
+        userIdentityCache.delete(Number(body.targetUserId));
+        if (body.newPassword && body.newPassword.trim()) {
+          watchPartyHub.removeAllUserSessions(Number(body.targetUserId));
+        }
         sendJson(res, 200, {
           user: redactAdminUser(updated),
           users: redactAdminUsers(activeDb().adminListUsers(adminId)),
@@ -1336,6 +1649,8 @@ export function registerStreamzApiMiddlewares(
           return;
         }
         activeDb().adminDeleteUser(adminId, targetId);
+        userIdentityCache.delete(targetId);
+        watchPartyHub.removeAllUserSessions(targetId);
         sendJson(res, 200, {
           ok: true,
           users: redactAdminUsers(activeDb().adminListUsers(adminId)),
@@ -1457,6 +1772,10 @@ export function registerStreamzApiMiddlewares(
     const token = extractBearerToken(req);
     if (token) {
       await activeDb().ensureHydratedFromTursoCloud();
+      const uid = activeDb().resolveUserIdFromToken(token);
+      if (uid) {
+        watchPartyHub.removeAllUserSessions(uid);
+      }
       activeDb().revokeSession(token);
     }
     sendJson(

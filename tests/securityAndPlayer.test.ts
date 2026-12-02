@@ -1126,3 +1126,154 @@ describe('Commercial SQLite WAL Database (Per-User Auth, Watch History & Dedupli
     expect(promoCheck.isPromo).toBe(true);
   });
 });
+
+describe('In-Memory Watch Party Hub & Client Clock Synchronization', () => {
+  it('creates rooms, rolls forward playhead on join, enforces host-only controls, transfers host on leave, and evicts empty rooms', async () => {
+    const { WatchPartyHub, isValidRoomCode, normalizeRoomCode } = await import(
+      '../src/server/watchPartyHub'
+    );
+    const { computeExpectedPartyPlayheadSec, normalizePartyCodeInput } = await import(
+      '../src/player/watchPartyClient'
+    );
+
+    expect(normalizeRoomCode('k7m-9p2!')).toBe('K7M9P2');
+    expect(normalizePartyCodeInput(' ab23-cd99 ')).toBe('AB23CD');
+
+    const hub = new WatchPartyHub();
+    const created = hub.createRoom({
+      userId: 1,
+      displayName: 'Alice',
+      avatarColor: '#E11D48',
+      clientViewerKey: 'tab_alice1234',
+      media: {
+        id: 'tt15239678',
+        name: 'Dune: Part Two',
+        type: 'movie',
+        genres: ['Sci-Fi'],
+        director: ['Denis Villeneuve'],
+        cast: ['Timothée Chalamet'],
+        videos: [],
+      },
+      positionSec: 120,
+      isPlaying: true,
+      playbackSpeed: 1,
+    });
+
+    expect(isValidRoomCode(created.room.code)).toBe(true);
+    expect(created.room.participants).toHaveLength(1);
+    expect(created.room.participants[0].isHost).toBe(true);
+    expect(hub.getActiveRoomCount()).toBe(1);
+
+    // Join second viewer (Bob)
+    const joined = hub.joinRoom({
+      code: created.room.code.toLowerCase(),
+      userId: 2,
+      displayName: 'Bob',
+      avatarColor: '#38BDF8',
+      clientViewerKey: 'tab_bob56789',
+    });
+    expect(joined.room.participants).toHaveLength(2);
+    expect(joined.room.positionSec).toBeGreaterThanOrEqual(120);
+
+    // Expected playhead advances smoothly when playing and freezes when paused
+    const playingExpected = computeExpectedPartyPlayheadSec(
+      {
+        positionSec: 300,
+        isPlaying: true,
+        playbackSpeed: 1,
+        updatedAtServerMs: Date.now() - 4000,
+      },
+      0,
+    );
+    expect(playingExpected).toBeGreaterThanOrEqual(303.5);
+    expect(playingExpected).toBeLessThanOrEqual(305.5);
+
+    const pausedExpected = computeExpectedPartyPlayheadSec(
+      {
+        positionSec: 300,
+        isPlaying: false,
+        playbackSpeed: 1,
+        updatedAtServerMs: Date.now() - 10_000,
+      },
+      0,
+    );
+    expect(pausedExpected).toBe(300);
+
+    // Host locks controls to host-only -> Bob cannot pause/seek, Alice can
+    const lockedSnap = hub.setControlMode({
+      code: created.room.code,
+      userId: 1,
+      clientViewerKey: 'tab_alice1234',
+      controlMode: 'host-only',
+    });
+    expect(lockedSnap.controlMode).toBe('host-only');
+
+    expect(() =>
+      hub.syncRoomState({
+        code: created.room.code,
+        userId: 2,
+        clientViewerKey: 'tab_bob56789',
+        event: 'pause',
+        positionSec: 180,
+        isPlaying: false,
+      }),
+    ).toThrow(/Host-only controls/i);
+
+    const hostSeekSnap = hub.syncRoomState({
+      code: created.room.code,
+      userId: 1,
+      clientViewerKey: 'tab_alice1234',
+      event: 'seek',
+      positionSec: 640,
+      isPlaying: false,
+    });
+    expect(hostSeekSnap.positionSec).toBe(640);
+    expect(hostSeekSnap.isPlaying).toBe(false);
+
+    // Chat strips control characters and caps length; unsupported reaction emojis are rejected
+    const chatMsg = hub.sendChatMessage({
+      code: created.room.code,
+      userId: 2,
+      clientViewerKey: 'tab_bob56789',
+      text: '  Great scene!\u0000\u0007  ',
+    });
+    expect(chatMsg.text).toBe('Great scene!');
+    expect(() =>
+      hub.sendReaction({
+        code: created.room.code,
+        userId: 2,
+        clientViewerKey: 'tab_bob56789',
+        emoji: '<script>alert(1)</script>',
+      }),
+    ).toThrow(/Unsupported reaction/i);
+
+    // Original host leaves -> Bob becomes host automatically
+    const aliceLeave = hub.leaveRoom({
+      code: created.room.code,
+      userId: 1,
+      clientViewerKey: 'tab_alice1234',
+    });
+    expect(aliceLeave.closed).toBe(false);
+
+    // Bob can now control the room as the new host!
+    const bobNowHostSnap = hub.syncRoomState({
+      code: created.room.code,
+      userId: 2,
+      clientViewerKey: 'tab_bob56789',
+      event: 'play',
+      positionSec: 645,
+      isPlaying: true,
+    });
+    expect(bobNowHostSnap.hostViewerId).toBe(joined.viewerId);
+
+    // Last viewer leaves -> room is immediately destroyed from RAM
+    const bobLeave = hub.leaveRoom({
+      code: created.room.code,
+      userId: 2,
+      clientViewerKey: 'tab_bob56789',
+    });
+    expect(bobLeave.closed).toBe(true);
+    expect(hub.getActiveRoomCount()).toBe(0);
+    hub.dispose();
+  });
+});

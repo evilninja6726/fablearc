@@ -1222,4 +1222,248 @@ describe('Strix-Style E2E & Security Audit Suite', () => {
     expect(appTsx).toContain("addon.manifest.id === 'community.desiflix.serials'");
     expect(appTsx).toContain('stripStreamOnlyProviderCatalogs');
   });
+
+  it('synchronizes real-time multi-viewer Watch Party playback, episodes, reactions, and chat over SSE with 0 DB writes', async () => {
+    const ctx = await createE2ETestServer();
+    try {
+      // 1. Register Host (Alice, first user -> admin) and provision Guest (Bob)
+      const aliceAuth = ctx.db.registerUser({
+        email: 'alice-party@fablearc.app',
+        password: 'PartyPassword123!',
+        displayName: 'Alice Host',
+      });
+      ctx.db.adminCreateUser(aliceAuth.state.user.id, {
+        email: 'bob-party@fablearc.app',
+        password: 'PartyPassword456!',
+        displayName: 'Bob Guest',
+      });
+      const bobAuth = ctx.db.loginUser({
+        email: 'bob-party@fablearc.app',
+        password: 'PartyPassword456!',
+      });
+
+      const dbCountsBefore = ctx.db.getStorageEfficiencyReport().counts;
+
+      // 2. Unauthenticated Watch Party requests are rejected with 401
+      const unauthCreate = await fetch(`${ctx.baseUrl}/api/watch-party`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'create' }),
+      });
+      expect(unauthCreate.status).toBe(401);
+
+      // 3. Alice creates a Watch Party room for Snowpiercer S1:E1 at 95s
+      const createResp = await fetch(`${ctx.baseUrl}/api/watch-party`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${aliceAuth.token}`,
+        },
+        body: JSON.stringify({
+          action: 'create',
+          viewerKey: 'tab_alice_main',
+          media: {
+            id: 'tt6156584',
+            name: 'Snowpiercer',
+            type: 'series',
+            genres: ['Sci-Fi', 'Thriller'],
+            director: [],
+            cast: [],
+            videos: [
+              { id: 'tt6156584:1:1', name: 'First, the Weather Changed', season: 1, episode: 1 },
+              { id: 'tt6156584:1:2', name: 'Prepare to Brace', season: 1, episode: 2 },
+            ],
+          },
+          episode: {
+            id: 'tt6156584:1:1',
+            name: 'First, the Weather Changed',
+            season: 1,
+            episode: 1,
+          },
+          preferredProviderCategory: '1ClickStream',
+          positionSec: 95,
+          isPlaying: true,
+        }),
+      });
+      expect(createResp.status).toBe(200);
+      const createdBody = (await createResp.json()) as {
+        room: { code: string; participants: unknown[] };
+        viewerId: string;
+        sseTicket: string;
+      };
+      expect(createdBody.room.code).toHaveLength(6);
+      expect(createdBody.sseTicket.length).toBeGreaterThan(16);
+
+      // 4. Forged SSE ticket is rejected with 401 before streaming headers
+      const forgedSse = await fetch(
+        `${ctx.baseUrl}/api/watch-party/events?code=${createdBody.room.code}&ticket=forged_ticket`,
+      );
+      expect(forgedSse.status).toBe(401);
+
+      // 5. Bob joins the room via 6-character code
+      const joinResp = await fetch(`${ctx.baseUrl}/api/watch-party`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bobAuth.token}`,
+        },
+        body: JSON.stringify({
+          action: 'join',
+          code: createdBody.room.code,
+          viewerKey: 'tab_bob_main',
+        }),
+      });
+      expect(joinResp.status).toBe(200);
+      const joinedBody = (await joinResp.json()) as {
+        room: { code: string; participants: Array<{ displayName: string }> };
+        viewerId: string;
+        sseTicket: string;
+      };
+      expect(joinedBody.room.participants).toHaveLength(2);
+
+      // 6. Open live SSE stream for Bob and collect real-time server-sent events
+      const sseController = new AbortController();
+      const bobSseEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+      const sseResp = await fetch(
+        `${ctx.baseUrl}/api/watch-party/events?code=${createdBody.room.code}&ticket=${encodeURIComponent(joinedBody.sseTicket)}`,
+        { signal: sseController.signal },
+      );
+      expect(sseResp.status).toBe(200);
+      expect(sseResp.headers.get('content-type')).toContain('text/event-stream');
+      expect(sseResp.headers.get('x-accel-buffering')).toBe('no');
+
+      const reader = sseResp.body!.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = '';
+      const pumpPromise = (async () => {
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            sseBuffer += decoder.decode(value, { stream: true });
+            let boundaryIdx: number;
+            while ((boundaryIdx = sseBuffer.indexOf('\n\n')) !== -1) {
+              const rawFrame = sseBuffer.slice(0, boundaryIdx);
+              sseBuffer = sseBuffer.slice(boundaryIdx + 2);
+              const lines = rawFrame.split('\n');
+              let evName = 'message';
+              let dataStr = '';
+              for (const line of lines) {
+                if (line.startsWith('event:')) evName = line.slice(6).trim();
+                else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+              }
+              if (dataStr) {
+                bobSseEvents.push({
+                  event: evName,
+                  data: JSON.parse(dataStr) as Record<string, unknown>,
+                });
+              }
+            }
+          }
+        } catch {
+          // Aborted on cleanup
+        }
+      })();
+
+      const waitForEvent = async (
+        predicate: (ev: { event: string; data: Record<string, unknown> }) => boolean,
+      ) => {
+        const deadline = Date.now() + 2500;
+        while (Date.now() < deadline) {
+          const found = bobSseEvents.find(predicate);
+          if (found) return found;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error(`Timed out waiting for SSE event. Received: ${JSON.stringify(bobSseEvents)}`);
+      };
+
+      // Initial snapshot delivered immediately on SSE attach
+      await waitForEvent((ev) => ev.event === 'sync');
+
+      // 7. Alice seeks to 420s & pauses -> Bob receives real-time SSE `sync` frame
+      const seekResp = await fetch(`${ctx.baseUrl}/api/watch-party`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${aliceAuth.token}`,
+        },
+        body: JSON.stringify({
+          action: 'sync',
+          code: createdBody.room.code,
+          viewerKey: 'tab_alice_main',
+          event: 'seek',
+          positionSec: 420,
+          isPlaying: false,
+        }),
+      });
+      expect(seekResp.status).toBe(200);
+
+      const syncedSeek = await waitForEvent(
+        (ev) => ev.event === 'sync' && ev.data.lastAction === 'seek' && ev.data.positionSec === 420,
+      );
+      expect(syncedSeek.data.isPlaying).toBe(false);
+
+      // 8. Alice switches to S1:E2, sends chat + reaction -> Bob receives all three in real time
+      await fetch(`${ctx.baseUrl}/api/watch-party`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${aliceAuth.token}`,
+        },
+        body: JSON.stringify({
+          action: 'sync',
+          code: createdBody.room.code,
+          viewerKey: 'tab_alice_main',
+          event: 'episode',
+          episode: { id: 'tt6156584:1:2', name: 'Prepare to Brace', season: 1, episode: 2 },
+          positionSec: 0,
+          isPlaying: true,
+        }),
+      });
+      await waitForEvent(
+        (ev) =>
+          ev.event === 'sync' &&
+          (ev.data.episode as { id?: string } | undefined)?.id === 'tt6156584:1:2',
+      );
+
+      await fetch(`${ctx.baseUrl}/api/watch-party`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${aliceAuth.token}`,
+        },
+        body: JSON.stringify({
+          action: 'chat',
+          code: createdBody.room.code,
+          viewerKey: 'tab_alice_main',
+          text: 'Episode 2 starting now!',
+        }),
+      });
+      await waitForEvent((ev) => ev.event === 'chat' && ev.data.text === 'Episode 2 starting now!');
+
+      await fetch(`${ctx.baseUrl}/api/watch-party`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${aliceAuth.token}`,
+        },
+        body: JSON.stringify({
+          action: 'reaction',
+          code: createdBody.room.code,
+          viewerKey: 'tab_alice_main',
+          emoji: '🔥',
+        }),
+      });
+      await waitForEvent((ev) => ev.event === 'reaction' && ev.data.emoji === '🔥');
+
+      sseController.abort();
+      await pumpPromise;
+
+      // 9. Verify 0 DB rows were added across all SQLite/Turso tables during the entire Watch Party!
+      const dbCountsAfter = ctx.db.getStorageEfficiencyReport().counts;
+      expect(dbCountsAfter).toEqual(dbCountsBefore);
+    } finally {
+      await ctx.close();
+    }
+  });
 });

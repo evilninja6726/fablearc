@@ -13,6 +13,7 @@ import {
   Globe,
   KeyRound,
   Layers,
+  Link2,
   LogOut,
   Moon,
   Pause,
@@ -29,6 +30,7 @@ import {
   Trash2,
   Tv,
   UserCheck,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -65,6 +67,15 @@ import {
   CinemaPlayerModal,
   WatchProgressEntry,
 } from './components/CinemaPlayerModal';
+import {
+  ActiveWatchPartySession,
+  buildWatchPartyInviteUrl,
+  computeExpectedPartyPlayheadSec,
+  createWatchPartyRoom,
+  joinWatchPartyRoom,
+  leaveWatchPartyRoom,
+  normalizePartyCodeInput,
+} from './player/watchPartyClient';
 import {
   AddonSvgEmblem,
   PlatformLogoEmblem,
@@ -728,6 +739,24 @@ export const App: React.FC = () => {
     resumeSec: number;
   } | null>(null);
 
+  // Watch Together (Watch Party) global session + Join Modal + `?party=CODE` invite link state
+  const [activePartySession, setActivePartySession] =
+    useState<ActiveWatchPartySession | null>(null);
+  const [joinPartyModalOpen, setJoinPartyModalOpen] = useState(false);
+  const [joinPartyCodeInput, setJoinPartyCodeInput] = useState('');
+  const [joinPartyBusy, setJoinPartyBusy] = useState(false);
+  const [joinPartyError, setJoinPartyError] = useState('');
+  const [pendingInvitePartyCode, setPendingInvitePartyCode] = useState<string>(() => {
+    try {
+      if (typeof window !== 'undefined' && window.location?.search) {
+        const params = new URLSearchParams(window.location.search);
+        const raw = params.get('party') || '';
+        return normalizePartyCodeInput(raw);
+      }
+    } catch {}
+    return '';
+  });
+
   // Streaming Catalogs Configurator Modal state
   const [configModalOpen, setConfigModalOpen] = useState(false);
   const [streamingConfig, setStreamingConfig] = useState<StreamingCatalogsConfig>(() => {
@@ -1022,6 +1051,8 @@ export const App: React.FC = () => {
     setEditingAddonId(null);
     setDossierItem(null);
     setPlayingSession(null);
+    setActivePartySession(null);
+    setJoinPartyModalOpen(false);
     setAuthModalOpen(true);
   }, []);
 
@@ -3216,6 +3247,191 @@ export const App: React.FC = () => {
     visibleShelves,
   ]);
 
+  const launchWatchPartyScreening = useCallback(
+    (session: ActiveWatchPartySession) => {
+      const offsetMs = session.room.serverNowMs - Date.now();
+      const targetResumeSec = Math.floor(
+        computeExpectedPartyPlayheadSec(session.room, offsetMs),
+      );
+      setActivePartySession(session);
+      setJoinPartyModalOpen(false);
+      setJoinPartyCodeInput('');
+      setJoinPartyError('');
+      setDossierPendingPlayRequest(null);
+      setDossierItem(null);
+
+      const initialMedia = session.room.media;
+      const initialEp =
+        session.room.episode ??
+        (initialMedia.type === 'series' ? initialMedia.videos?.[0] : undefined);
+
+      setPlayingSession({
+        media: initialMedia,
+        episode: initialEp,
+        resumeSec: targetResumeSec,
+      });
+
+      // Hydrate full episode list in background for series rooms without interrupting playback
+      if (initialMedia.type === 'series' && (initialMedia.videos?.length ?? 0) <= 1) {
+        fetchMetaFromAddons(
+          addonsLatestRef.current,
+          initialMedia.type,
+          initialMedia.id,
+          initialMedia,
+        )
+          .then((enriched) => {
+            if (!enriched) return;
+            setPlayingSession((prev) =>
+              prev && prev.media.id === enriched.id
+                ? {
+                    ...prev,
+                    media: enriched,
+                    episode:
+                      enriched.videos.find((v) => v.id === prev.episode?.id) ??
+                      prev.episode ??
+                      enriched.videos[0],
+                  }
+                : prev,
+            );
+          })
+          .catch(() => {});
+      }
+    },
+    [],
+  );
+
+  const startingDossierPartyRef = useRef(false);
+
+  // Close Join Watch Party modal on Escape key
+  useEffect(() => {
+    if (!joinPartyModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setJoinPartyModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [joinPartyModalOpen]);
+
+  const handleJoinPartyByCode = useCallback(
+    async (rawCode: string, clearActiveIfNotFound = false) => {
+      const cleanCode = normalizePartyCodeInput(rawCode);
+      if (cleanCode.length !== 6) {
+        setJoinPartyError('Please enter a valid 6-character Watch Party code.');
+        return;
+      }
+      if (!authToken || !currentUser) {
+        setPendingInvitePartyCode(cleanCode);
+        setJoinPartyModalOpen(false);
+        setAuthModalOpen(true);
+        return;
+      }
+      setJoinPartyBusy(true);
+      setJoinPartyError('');
+      try {
+        const joined = await joinWatchPartyRoom({
+          authToken,
+          code: cleanCode,
+        });
+        launchWatchPartyScreening(joined);
+        setUserToastCard({
+          kind: 'success',
+          text: `Joined Watch Party ${joined.room.code} · "${joined.room.media.name}"`,
+        });
+      } catch (err) {
+        if (clearActiveIfNotFound) {
+          setActivePartySession(null);
+        }
+        const msg = err instanceof Error ? err.message : 'Unable to join Watch Party.';
+        setJoinPartyError(msg);
+        setUserToastCard({ kind: 'error', text: msg });
+      } finally {
+        setJoinPartyBusy(false);
+      }
+    },
+    [authToken, currentUser, launchWatchPartyScreening],
+  );
+
+  // Automatically process `?party=CODE` invite URLs (even across sign-in!)
+  useEffect(() => {
+    if (!pendingInvitePartyCode || pendingInvitePartyCode.length !== 6) return;
+    if (!authToken) {
+      setAuthModalOpen(true);
+      return;
+    }
+    if (!currentUser || addons.length === 0) return;
+
+    const codeToJoin = pendingInvitePartyCode;
+    setPendingInvitePartyCode('');
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('party')) {
+        url.searchParams.delete('party');
+        const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+    } catch {}
+
+    void handleJoinPartyByCode(codeToJoin);
+  }, [addons.length, authToken, currentUser, handleJoinPartyByCode, pendingInvitePartyCode]);
+
+  const handleStartWatchPartyFromDossier = useCallback(
+    async (item: StremioMediaItem) => {
+      if (!currentUser || !authToken) {
+        setAuthModalOpen(true);
+        return;
+      }
+      if (startingDossierPartyRef.current) return;
+      startingDossierPartyRef.current = true;
+      try {
+        if (activePartySession) {
+          await leaveWatchPartyRoom({
+            authToken,
+            code: activePartySession.room.code,
+            viewerKey: activePartySession.viewerKey,
+          });
+        }
+        const savedEntry = progressMap[item.id];
+        const targetEp =
+          item.type === 'series'
+            ? item.videos.find((v) => v.id === savedEntry?.episodeId) ?? item.videos[0]
+            : undefined;
+        const resumeSec = savedEntry?.positionSec ? Math.floor(savedEntry.positionSec) : 0;
+        const created = await createWatchPartyRoom({
+          authToken,
+          media: item,
+          episode: targetEp ?? null,
+          positionSec: resumeSec,
+          isPlaying: true,
+        });
+        const inviteUrl = buildWatchPartyInviteUrl(created.room.code);
+        navigator.clipboard?.writeText(inviteUrl).catch(() => {});
+        setActivePartySession(created);
+        setDossierPendingPlayRequest(null);
+        setDossierItem(null);
+        setPlayingSession({
+          media: item,
+          episode: targetEp,
+          streams: dossierStreams.length > 0 ? [...dossierStreams] : undefined,
+          resumeSec,
+        });
+        setUserToastCard({
+          kind: 'success',
+          text: `Watch Party ${created.room.code} live · Invite link copied!`,
+        });
+      } catch (err) {
+        setUserToastCard({
+          kind: 'error',
+          text: err instanceof Error ? err.message : 'Could not start Watch Party.',
+        });
+      } finally {
+        startingDossierPartyRef.current = false;
+      }
+    },
+    [activePartySession, authToken, currentUser, dossierStreams, progressMap],
+  );
+
   const effectiveNav: NavSection = currentUser ? activeNav : 'discover';
 
   return (
@@ -3373,6 +3589,38 @@ export const App: React.FC = () => {
               </button>
             )}
           </form>
+
+          <button
+            type="button"
+            className={`dock-watch-party-btn ${activePartySession ? 'live' : ''}`}
+            onClick={() => {
+              if (!currentUser) {
+                setAuthModalOpen(true);
+                return;
+              }
+              if (activePartySession) {
+                void handleJoinPartyByCode(activePartySession.room.code, true);
+              } else {
+                setJoinPartyError('');
+                setJoinPartyModalOpen(true);
+              }
+            }}
+            title={
+              activePartySession
+                ? `Return to active Watch Party ${activePartySession.room.code}`
+                : 'Join a friend’s Watch Party with a 6-character code'
+            }
+          >
+            {activePartySession && (
+              <span className="watch-party-live-dot" aria-hidden="true" />
+            )}
+            <Users size={14} />
+            <span>
+              {activePartySession
+                ? `Party · ${activePartySession.room.code}`
+                : 'Watch Party'}
+            </span>
+          </button>
 
           <button
             type="button"
@@ -5080,6 +5328,16 @@ export const App: React.FC = () => {
 
                     <button
                       type="button"
+                      className="glass-secondary-btn watch-party-dossier-btn"
+                      onClick={() => handleStartWatchPartyFromDossier(dossierItem)}
+                      title="Start a synchronized Watch Party room and copy invite link"
+                    >
+                      <Users size={15} />
+                      <span>Watch Party</span>
+                    </button>
+
+                    <button
+                      type="button"
                       className="glass-secondary-btn"
                       onClick={handleSurpriseMePick}
                       title="Pick another random top-rated Movie or Series"
@@ -5523,8 +5781,13 @@ export const App: React.FC = () => {
       {/* Cinema Video Player Modal (Authenticated Only) */}
       {currentUser && playingSession && (
         <CinemaPlayerModal
+          key={playingSession.media.id}
           media={playingSession.media}
           addons={addons}
+          authToken={authToken}
+          initialPartySession={activePartySession}
+          onPartySessionChange={(nextParty) => setActivePartySession(nextParty)}
+          onJoinExternalPartyRoom={(nextSession) => launchWatchPartyScreening(nextSession)}
           initialEpisode={playingSession.episode}
           initialStream={playingSession.stream}
           initialStreams={
@@ -5607,6 +5870,105 @@ export const App: React.FC = () => {
           themeMode={themeMode}
           onToggleTheme={toggleThemeMode}
         />
+      )}
+
+      {/* Join Watch Party Modal (Homepage / Header Quick Entry) */}
+      {joinPartyModalOpen && (
+        <div
+          className="server-testing-modal-backdrop"
+          onClick={() => setJoinPartyModalOpen(false)}
+        >
+          <div
+            className="server-testing-modal-card watch-party-join-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Join Watch Party"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="watch-party-modal-head">
+              <div className="server-testing-modal-badge mono">
+                <Users size={13} />
+                <span>WATCH TOGETHER · REAL-TIME SYNC</span>
+              </div>
+              <button
+                type="button"
+                className="player-icon-btn small"
+                onClick={() => setJoinPartyModalOpen(false)}
+                aria-label="Close Join Watch Party dialog"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <h3>Join a Watch Party</h3>
+            <p>
+              Enter your friend’s 6-character room code to jump straight into their movie or series at the exact live timestamp. To host a room, open any title and click <strong>Watch Party</strong>.
+            </p>
+
+            {joinPartyError && (
+              <div className="watch-party-error-banner" role="alert">
+                <span>{joinPartyError}</span>
+              </div>
+            )}
+
+            <form
+              className="watch-party-modal-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleJoinPartyByCode(joinPartyCodeInput);
+              }}
+            >
+              <input
+                type="text"
+                className="watch-party-modal-code-input mono"
+                placeholder="E.G. K7M9P2"
+                aria-label="6-character Watch Party room code"
+                maxLength={6}
+                autoFocus
+                value={joinPartyCodeInput}
+                onChange={(e) =>
+                  setJoinPartyCodeInput(normalizePartyCodeInput(e.target.value))
+                }
+              />
+              <div className="server-testing-modal-actions">
+                <button
+                  type="submit"
+                  className="neon-primary-btn"
+                  disabled={joinPartyBusy || joinPartyCodeInput.length !== 6}
+                >
+                  <Users size={16} />
+                  <span>{joinPartyBusy ? 'Joining Room…' : 'Join Screening'}</span>
+                </button>
+                {activePartySession && (
+                  <button
+                    type="button"
+                    className="glass-secondary-btn"
+                    onClick={() => {
+                      if (authToken) {
+                        void leaveWatchPartyRoom({
+                          authToken,
+                          code: activePartySession.room.code,
+                          viewerKey: activePartySession.viewerKey,
+                        });
+                      }
+                      setActivePartySession(null);
+                      setJoinPartyModalOpen(false);
+                    }}
+                  >
+                    <span>Leave Active Room</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="glass-secondary-btn"
+                  onClick={() => setJoinPartyModalOpen(false)}
+                >
+                  <span>Cancel</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* Password Change Modal */}

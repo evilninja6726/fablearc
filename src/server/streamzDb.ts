@@ -1782,6 +1782,33 @@ export class StreamZDatabase {
     return row.user_id;
   }
 
+  public getUserBasicProfile(userId: number): {
+    id: number;
+    displayName: string;
+    avatarColor: string;
+    role: UserRole;
+  } | null {
+    const row = this.db
+      .prepare(
+        'SELECT id, display_name, avatar_color, role FROM users WHERE id = ?',
+      )
+      .get(userId) as
+      | {
+          id: number;
+          display_name: string;
+          avatar_color: string;
+          role: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      displayName: row.display_name,
+      avatarColor: row.avatar_color || '#E11D48',
+      role: row.role === 'admin' ? 'admin' : 'user',
+    };
+  }
+
   public getUserState(userId: number): UserStatePayload {
     const userRow = this.db
       .prepare(
