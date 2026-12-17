@@ -1035,7 +1035,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       incomingList: StremioStreamItem[],
     ): StremioStreamItem[] => {
       const cleanIncoming = incomingList.filter((s) => s.kind !== 'youtube');
-      if (prevList.length === 0) return sortStreamsByDecreasingQuality(cleanIncoming);
+      if (prevList.length === 0) return applyCachedServerHealth(cleanIncoming);
       // Match strictly by stream URL so measured metrics NEVER overwrite a different episode's `url` or `title`!
       const measuredByUrl = new Map<string, StremioStreamItem>();
       for (const p of prevList) {
@@ -1049,7 +1049,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
           measuredByUrl.set(p.url, p);
         }
       }
-      if (measuredByUrl.size === 0) return sortStreamsByDecreasingQuality(cleanIncoming);
+      if (measuredByUrl.size === 0) return applyCachedServerHealth(cleanIncoming);
       const merged = cleanIncoming
         .map((itemStream) => {
           const measured = itemStream.url ? measuredByUrl.get(itemStream.url) : undefined;
@@ -1078,7 +1078,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
           };
         })
         .filter((s) => !isOfflineStream(s));
-      return sortStreamsByDecreasingQuality(merged);
+      return applyCachedServerHealth(sortStreamsByDecreasingQuality(merged));
     };
 
     const pickBestPlayableStream = (
@@ -1667,7 +1667,10 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       if (!u || probedHlsRuntimeUrlsRef.current.has(u)) return false;
       return (
         s.kind === 'direct' &&
-        (s.isHls || /\.m3u8(\?|$)|\/hls\/|\/playlist\//i.test(u))
+        (s.isHls ||
+          /\.m3u8(\?|$)|\/hls\/|\/playlist\//i.test(u) ||
+          /\.m3u8(\?|$)|\/hls\/|\/playlist\//i.test(s.url || '') ||
+          /\bhls\b/i.test(`${s.name} ${s.title}`))
       );
     });
     if (unprobedHls.length === 0) return;
@@ -1741,14 +1744,18 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     setResolvedDirectUrl(preResolvedCdn);
 
     const isM3u8 =
-      currentStream.isHls || streamUrl.toLowerCase().includes('.m3u8');
+      currentStream.isHls ||
+      /\.m3u8(\?|$)/i.test(streamUrl) ||
+      /\.m3u8(\?|$)/i.test(preResolvedCdn);
     if (isM3u8) {
       setUseFfmpegAudioEngine(false);
       setProbedAudioTracks([]);
       setProbedDurationSec(0);
       setSelectedAudioTrackIndex(0);
       setProbingAudio(false);
-      setResolvedDirectUrl(streamUrl);
+      setResolvedDirectUrl(
+        /\.m3u8(\?|$)/i.test(preResolvedCdn) ? preResolvedCdn : streamUrl,
+      );
       setProbedStreamUrl(streamUrl);
       return;
     }
@@ -2087,8 +2094,11 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       return;
     }
 
+    const effectivePreviewUrl = resolvedDirectUrl || activeStream.resolvedDirectUrl || activeStream.url;
     const isM3u8Playlist =
-      activeStream.isHls || activeStream.url.toLowerCase().includes('.m3u8');
+      activeStream.isHls ||
+      /\.m3u8(\?|$)/i.test(activeStream.url) ||
+      /\.m3u8(\?|$)/i.test(effectivePreviewUrl);
 
     // Wait for /api/media-probe to finish unwrapping the CDN URL & selecting the audio track before opening the stream
     if (!isM3u8Playlist && probedStreamUrl !== activeStream.url) {
@@ -2100,7 +2110,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     let effectCancelled = false;
     let cleanupHotSwap: (() => void) | null = null;
     let cleanupLoadedMeta: (() => void) | null = null;
-    const effectiveCdnUrl = resolvedDirectUrl || activeStream.url;
+    const effectiveCdnUrl = resolvedDirectUrl || activeStream.resolvedDirectUrl || activeStream.url;
     const targetInitialSec = Math.max(
       0,
       Math.floor(
@@ -2136,7 +2146,9 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
         levelLoadingMaxRetry: 1,
       });
       hlsRef.current = hls;
-      hls.loadSource(activeStream.url);
+      hls.loadSource(
+        /\.m3u8(\?|$)/i.test(effectiveCdnUrl) ? effectiveCdnUrl : activeStream.url,
+      );
       hls.attachMedia(video);
 
       const syncHlsAudioTracks = (autoPickDefault: boolean) => {

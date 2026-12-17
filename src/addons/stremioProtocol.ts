@@ -1175,9 +1175,10 @@ export function isStreamMatchingRequestedMedia(params: {
 }
 
 /**
- * Checks whether a stream explicitly carries a verified release year (within ±1 of target movie year),
- * explicit IMDb ID (`tt...`), or explicit `SxxExx` series episode marker — distinguishing verified file
+ * Checks whether a stream's visible filename/title/description explicitly carries a verified release year
+ * (within ±1 of target movie year) or explicit `SxxExx` series episode marker — distinguishing verified file
  * releases (e.g. `Female.Vampire.1973.1080p.BluRay`) from blind-echo yearless web-embed scrapers.
+ * Note: Never trusts `tt...` IDs echoed inside addon bridge/proxy URLs!
  */
 export function hasExplicitMediaYearOrIdVerification(params: {
   mediaType: string;
@@ -1187,14 +1188,6 @@ export function hasExplicitMediaYearOrIdVerification(params: {
 }): boolean {
   const text = params.combinedText || '';
   if (!text.trim()) return false;
-
-  const targetImdbMatch = (params.mediaItem?.imdbId || params.videoId).match(/^(tt\d{5,10})/i);
-  if (targetImdbMatch) {
-    const imdbIdLower = targetImdbMatch[1]!.toLowerCase();
-    if (text.toLowerCase().includes(imdbIdLower)) {
-      return true;
-    }
-  }
 
   if (params.mediaType === 'series') {
     const ep = parseExplicitSeasonEpisodes(text);
@@ -1261,10 +1254,11 @@ export function parseExpectedRuntimeSec(runtime?: string | null): number | null 
 
 /**
  * Validates whether a stream's actual video duration matches the movie's expected metadata runtime (`0.00 MB` Render bandwidth).
- * - Unverified / yearless blind-echo streams: strict `max(7m, ±8%)` tolerance (covers 4.17% PAL 25fps speedup + studio logos,
- *   catching wrong-movie collisions like 90.1m *Female Fight Club* returned for 105m *Female Vampire*).
- * - Year/ID-verified file releases (`Title.1973.1080p`): wide `max(20m, ±24%)` tolerance so Director's / Extended Cuts are preserved,
- *   while 2-minute trailers/samples masquerading as full movies are still rejected.
+ * Uses an asymmetric cinema-accurate tolerance:
+ * - Shorter than expected (`actual < expected`): strict `max(7m, -8.5%)` for ALL streams (covers 4.17% PAL 25fps speedup + credit trim,
+ *   while rejecting shorter wrong movies like 90.1m *Female Fight Club* for 105m *Female Vampire*, truncated rips, and trailers).
+ * - Longer than expected (`actual > expected`): `max(7m, +8.5%)` for yearless web-embed scrapers, and `max(20m, +24%)` for streams
+ *   whose visible title/description explicitly verifies the release year (preserving Extended / Director's Cuts).
  */
 export function isStreamDurationMatchingExpectedRuntime(params: {
   mediaType: string;
@@ -1278,11 +1272,16 @@ export function isStreamDurationMatchingExpectedRuntime(params: {
   if (!expected || expected < 2400) return true;
   if (!Number.isFinite(actual) || actual <= 15) return true;
 
-  const maxAllowedDiffSec = params.hasVerifiedReleaseYear
-    ? Math.max(1200, expected * 0.24)
-    : Math.max(420, expected * 0.08);
+  if (actual < expected) {
+    const maxShorterDiffSec = Math.max(420, expected * 0.085);
+    return expected - actual <= maxShorterDiffSec;
+  }
 
-  return Math.abs(actual - expected) <= maxAllowedDiffSec;
+  const maxLongerDiffSec = params.hasVerifiedReleaseYear
+    ? Math.max(1200, expected * 0.24)
+    : Math.max(420, expected * 0.085);
+
+  return actual - expected <= maxLongerDiffSec;
 }
 
 /**
@@ -1427,13 +1426,17 @@ export async function filterMismatchedRuntimeHlsStreamsInBrowser(
   }
 
   const hlsCandidates = streams
-    .filter(
-      (s) =>
-        s.kind === 'direct' &&
-        Boolean(s.url) &&
-        (s.isHls || /\.m3u8(\?|$)|\/hls\/|\/playlist\//i.test(s.url || '')),
-    )
-    .slice(0, 10);
+    .filter((s) => {
+      if (s.kind !== 'direct' || (!s.url && !s.resolvedDirectUrl)) return false;
+      const targetU = s.resolvedDirectUrl || s.url || '';
+      return (
+        s.isHls ||
+        /\.m3u8(\?|$)|\/hls\/|\/playlist\//i.test(targetU) ||
+        /\.m3u8(\?|$)|\/hls\/|\/playlist\//i.test(s.url || '') ||
+        /\bhls\b/i.test(`${s.name} ${s.title}`)
+      );
+    })
+    .slice(0, 12);
 
   if (hlsCandidates.length === 0) {
     return { validStreams: streams, rejectedStreamIds, rejectedUrls };
@@ -3043,11 +3046,13 @@ export async function fetchStreamsFromAddons(
               const knownNoSeek = urlCheck.normalizedUrl
                 .toLowerCase()
                 .includes('video-downloads.googleusercontent.com');
+              // Check visible `title` and `rawDesc` only (excluding AIOStreams' synthetic `behaviorHints.filename`
+              // which auto-templates `${meta.name}.${meta.year}` onto yearless web-embed scrapers like CineStream)
               const hasVerifiedReleaseYear = hasExplicitMediaYearOrIdVerification({
                 mediaType,
                 videoId,
                 mediaItem,
-                combinedText: `${hintFilename}\n${title}\n${rawDesc}\n${urlCheck.normalizedUrl}`,
+                combinedText: `${title}\n${rawDesc}`,
               });
               results.push({
                 id: `${addon.manifest.id}-${videoId}-direct-${idx}`,

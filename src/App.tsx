@@ -1604,7 +1604,7 @@ export const App: React.FC = () => {
         incomingList: StremioStreamItem[],
       ): StremioStreamItem[] => {
         const cleanIncoming = incomingList.filter((s) => s.kind !== 'youtube');
-        if (prevList.length === 0) return sortStreamsByDecreasingQuality(cleanIncoming);
+        if (prevList.length === 0) return applyCachedServerHealth(cleanIncoming);
         const measuredById = new Map<string, StremioStreamItem>();
         for (const p of prevList) {
           if (
@@ -1616,7 +1616,7 @@ export const App: React.FC = () => {
             measuredById.set(p.id, p);
           }
         }
-        if (measuredById.size === 0) return sortStreamsByDecreasingQuality(cleanIncoming);
+        if (measuredById.size === 0) return applyCachedServerHealth(cleanIncoming);
         const merged = cleanIncoming
           .map((itemStream) => {
             const measured = measuredById.get(itemStream.id);
@@ -1645,7 +1645,7 @@ export const App: React.FC = () => {
             };
           })
           .filter((s) => !isOfflineStream(s));
-        return sortStreamsByDecreasingQuality(merged);
+        return applyCachedServerHealth(sortStreamsByDecreasingQuality(merged));
       };
 
       let firstWaveBenchmarked = false;
@@ -1760,12 +1760,25 @@ export const App: React.FC = () => {
                 }
               }
 
+              if (mediaContext.type === 'movie' && mediaContext.runtime) {
+                const { validStreams } = await filterMismatchedRuntimeHlsStreamsInBrowser(
+                  finalVerified,
+                  mediaContext,
+                );
+                if (validStreams.length !== finalVerified.length) {
+                  finalVerified = validStreams;
+                  setDossierStreams((prev) =>
+                    applyCachedServerHealth(prev).filter((s) => !isOfflineStream(s)),
+                  );
+                }
+              }
+
               setDossierBenchmarkingServers(false);
               setPlayingSession((prevSession) => {
                 if (prevSession && prevSession.media.id === mediaContext.id) {
                   return {
                     ...prevSession,
-                    streams: finalVerified,
+                    streams: applyCachedServerHealth(finalVerified),
                   };
                 }
                 return prevSession;

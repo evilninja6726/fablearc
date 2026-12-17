@@ -1694,6 +1694,15 @@ describe('Strict Stream Media Matching & No-Seek End-of-List Ordering', () => {
         hasVerifiedReleaseYear: false,
       }),
     ).toBe(false);
+    // Even if an addon synthetically injected `hasVerifiedReleaseYear: true`, a 14.1% shorter movie (90m vs 105m) is rejected
+    expect(
+      isStreamDurationMatchingExpectedRuntime({
+        mediaType: 'movie',
+        expectedRuntimeSec: 6300,
+        actualDurationSec: 5410.24,
+        hasVerifiedReleaseYear: true,
+      }),
+    ).toBe(false);
     expect(
       isStreamDurationMatchingExpectedRuntime({
         mediaType: 'movie',
@@ -1826,6 +1835,15 @@ describe('Strict Stream Media Matching & No-Seek End-of-List Ordering', () => {
         videoId: 'tt0133093',
         mediaItem: { id: 'tt0133093', name: 'The Matrix', year: '1999' },
         combinedText: 'The Matrix Auto • HLS CineStream Castle',
+      }),
+    ).toBe(false);
+    // Echoed tt... IDs inside bridge metadata/URLs must NOT grant verified-year tolerance without an explicit release year
+    expect(
+      hasExplicitMediaYearOrIdVerification({
+        mediaType: 'movie',
+        videoId: 'tt0069745',
+        mediaItem: { id: 'tt0069745', name: 'Female Vampire', year: '1973' },
+        combinedText: '🍿 Female Vampire\nAuto • HLS\nhttps://cncverse.example/bridge/tt0069745/auto',
       }),
     ).toBe(false);
 
