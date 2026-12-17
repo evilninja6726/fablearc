@@ -1277,3 +1277,389 @@ describe('In-Memory Watch Party Hub & Client Clock Synchronization', () => {
     hub.dispose();
   });
 });
+
+describe('Strict Stream Media Matching & No-Seek End-of-List Ordering', () => {
+  it('filters out streams belonging to a different movie, wrong sequel/year, movie-for-series, or wrong episode while keeping valid & generic streams', async () => {
+    const { isStreamMatchingRequestedMedia } = await import(
+      '../src/addons/stremioProtocol'
+    );
+
+    const dunePartTwo = {
+      id: 'tt15239678',
+      imdbId: 'tt15239678',
+      name: 'Dune: Part Two',
+      year: '2024',
+      releaseInfo: '2024',
+    };
+
+    // Valid Dune: Part Two streams ("Part Two", "Part 2", generic HLS server)
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt15239678',
+        mediaItem: dunePartTwo,
+        streamName: 'PenguPlay 4K',
+        streamTitle: 'Dune.Part.Two.2024.2160p.AMZN.WEB-DL.DDP5.1.H.265.mkv',
+        streamUrl: 'https://pixeldrain.dev/api/file/abc12345',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt15239678',
+        mediaItem: dunePartTwo,
+        streamName: 'HdHub 1080p',
+        streamTitle: '[HdHub4u] Dune Part 2 (2024) 1080p Dual Audio [Hindi + English] WEB-DL.mkv',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt15239678',
+        mediaItem: dunePartTwo,
+        streamName: '1ClickStream',
+        streamTitle: 'Auto (HLS) · 1080p Multi-Audio',
+        streamUrl: 'https://cdn.example.com/hls/playlist.m3u8',
+      }),
+    ).toBe(true);
+
+    // Reject wrong movie / prequel ("Dune 2021", "Animal 2023", or TV series episode S01E01)
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt15239678',
+        mediaItem: dunePartTwo,
+        streamName: 'HdHub 1080p',
+        streamTitle: 'Dune.2021.1080p.BluRay.x264.mkv',
+      }),
+    ).toBe(false);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt15239678',
+        mediaItem: dunePartTwo,
+        streamName: 'DesiFlix',
+        streamTitle: 'Animal (2023) 1080p Hindi WEB-DL.mkv',
+      }),
+    ).toBe(false);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt15239678',
+        mediaItem: dunePartTwo,
+        streamName: 'CNCVerse',
+        streamTitle: 'Dune.Prophecy.S01E01.1080p.WEB-DL.mkv',
+      }),
+    ).toBe(false);
+
+    // Numeric movie title ("1917" released in 2019) keeps "1917" as title and validates 2019 as year
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt8579674',
+        mediaItem: { id: 'tt8579674', name: '1917', releaseInfo: '2019' },
+        streamName: 'PenguPlay',
+        streamTitle: '1917.2019.2160p.UHD.BluRay.x265.mkv',
+      }),
+    ).toBe(true);
+
+    // Series Snowpiercer (2020–2024) S01E01 rejects 2013 Snowpiercer Movie, rejects S01E02, and rejects Breaking Bad S01E01
+    const snowpiercerSeries = {
+      id: 'tt6156584',
+      imdbId: 'tt6156584',
+      name: 'Snowpiercer',
+      releaseInfo: '2020–2024',
+    };
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'series',
+        videoId: 'tt6156584:1:1',
+        mediaItem: snowpiercerSeries,
+        streamName: 'CNCVerse',
+        streamTitle: 'Snowpiercer.S01E01.First.the.Weather.Changed.1080p.NF.WEB-DL.mkv',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'series',
+        videoId: 'tt6156584:1:1',
+        mediaItem: snowpiercerSeries,
+        streamName: 'HdHub',
+        streamTitle: 'Snowpiercer.2013.1080p.BluRay.Hindi.English.mkv',
+      }),
+    ).toBe(false);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'series',
+        videoId: 'tt6156584:1:1',
+        mediaItem: snowpiercerSeries,
+        streamName: 'CNCVerse',
+        streamTitle: 'Snowpiercer.S01E02.1080p.NF.WEB-DL.mkv',
+      }),
+    ).toBe(false);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'series',
+        videoId: 'tt6156584:1:1',
+        mediaItem: snowpiercerSeries,
+        streamName: 'DesiFlix',
+        streamTitle: 'Breaking.Bad.S01E01.1080p.BluRay.mkv',
+      }),
+    ).toBe(false);
+
+    // Multi-line Stremio badge header + generic URL basename (`/video.mp4` / `/download.mkv`)
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt15239678',
+        mediaItem: dunePartTwo,
+        streamName: 'TorBox 4K',
+        streamTitle: '⚡ TorBox · Cached · 4K HDR\n📁 Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.mkv\n🔊 Hindi + English · 14.2 GB',
+        streamUrl: 'https://cdn.example.com/files/video.mp4',
+      }),
+    ).toBe(true);
+
+    // Embedded 4-digit year inside the movie/series title itself ("Wonder Woman 1984" (2020), "Scam 1992" (2020))
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt7126948',
+        mediaItem: { id: 'tt7126948', name: 'Wonder Woman 1984', releaseInfo: '2020' },
+        streamName: 'PenguPlay',
+        streamTitle: 'Wonder.Woman.1984.2020.2160p.WEB-DL.DDP5.1.Atmos.mkv',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt0451279',
+        mediaItem: { id: 'tt0451279', name: 'Wonder Woman', releaseInfo: '2017' },
+        streamName: 'PenguPlay',
+        streamTitle: 'Wonder.Woman.1984.2020.2160p.WEB-DL.mkv',
+      }),
+    ).toBe(false);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'series',
+        videoId: 'tt12392504:1:1',
+        mediaItem: { id: 'tt12392504', name: 'Scam 1992: The Harshad Mehta Story', releaseInfo: '2020' },
+        streamName: 'DesiFlix',
+        streamTitle: 'Scam.1992.The.Harshad.Mehta.Story.S01E01.1080p.SONYLIV.WEB-DL.mkv',
+      }),
+    ).toBe(true);
+
+    // Diacritic / accented titles ("Shōgun", "Narcos: México"), split S3.E01, short lang codes ("Hin.Eng"), and edition words inside target ("The Final Cut", "The Lego Movie")
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'series',
+        videoId: 'tt2788316:1:1',
+        mediaItem: { id: 'tt2788316', name: 'Shōgun', releaseInfo: '2024' },
+        streamName: 'CNCVerse',
+        streamTitle: 'Shogun.S01E01.2160p.DSNP.WEB-DL.mkv',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'series',
+        videoId: 'tt8714904:1:1',
+        mediaItem: { id: 'tt8714904', name: 'Narcos: México', releaseInfo: '2018' },
+        streamName: 'CNCVerse',
+        streamTitle: 'Narcos.Mexico.S01E01.1080p.NF.WEB-DL.mkv',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'series',
+        videoId: 'tt12004706:3:1',
+        mediaItem: { id: 'tt12004706', name: 'Panchayat', releaseInfo: '2020' },
+        streamName: 'DesiFlix',
+        streamTitle: 'Panchayat.S3.E01.1080p.AMZN.WEB-DL.mkv',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt15354916',
+        mediaItem: { id: 'tt15354916', name: 'Jawan', releaseInfo: '2023' },
+        streamName: 'HdHub',
+        streamTitle: 'Jawan.Hin.Eng.1080p.NF.WEB-DL.mkv',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt0364343',
+        mediaItem: { id: 'tt0364343', name: 'The Final Cut', releaseInfo: '2004' },
+        streamName: 'PlavioHD',
+        streamTitle: 'The.Final.Cut.2004.1080p.WEB-DL.mkv',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt1490017',
+        mediaItem: { id: 'tt1490017', name: 'The Lego Movie', releaseInfo: '2014' },
+        streamName: 'PlavioHD',
+        streamTitle: 'The.Lego.Movie.2014.1080p.BluRay.mkv',
+      }),
+    ).toBe(true);
+
+    // Single-word strictness ("Dune" rejects yearless "Dune.Prophecy.1080p") & AKA alias validation
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt1160419',
+        mediaItem: { id: 'tt1160419', name: 'Dune', releaseInfo: '2021' },
+        streamName: 'CNCVerse',
+        streamTitle: 'Dune.Prophecy.1080p.WEB-DL.mkv',
+      }),
+    ).toBe(false);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt8178634',
+        mediaItem: { id: 'tt8178634', name: 'RRR', releaseInfo: '2022' },
+        streamName: 'Movies4u',
+        streamTitle: 'RRR.AKA.Rise.Roar.Revolt.2022.2160p.WEB-DL.mkv',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt8178634',
+        mediaItem: { id: 'tt8178634', name: 'RRR', releaseInfo: '2022' },
+        streamName: 'Movies4u',
+        streamTitle: 'Pushpa.AKA.The.Rise.2022.2160p.WEB-DL.mkv',
+      }),
+    ).toBe(false);
+
+    // Reject TV show specials & multi-line conflicting titles even when Line 1 echoes "RRR (2022)"
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt8178634',
+        mediaItem: { id: 'tt8178634', name: 'RRR', releaseInfo: '2022' },
+        streamName: '🎬VegaMoviesProvider ❄️ 1080p • CNCVerse Bridge',
+        streamTitle:
+          'RRR (2022)\nNew Year Celebrations With RRR 2022 Hindi Complete ZEE5 Tv Show 1080p\nHubCloud 10Gbps [Download]',
+      }),
+    ).toBe(false);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt8178634',
+        mediaItem: { id: 'tt8178634', name: 'RRR', releaseInfo: '2022' },
+        streamName: '🎬Movies4u ❄️ 1080p • CNCVerse Bridge',
+        streamTitle: 'RRR (2022) Dual Audio [Hindi + Telugu] 1080p WEB-DL\nHubCloud 10Gbps [Download]',
+      }),
+    ).toBe(true);
+  });
+
+  it('sorts all No Seek (supportsByteRange === false) streams to the very end after all seekable direct & external streams and persists via markStreamNoSeekInCache', async () => {
+    const {
+      sortStreamsByDecreasingQuality,
+      isNoSeekStream,
+      markStreamNoSeekInCache,
+      applyCachedServerHealth,
+    } = await import('../src/addons/stremioProtocol');
+
+    const mixedStreams = [
+      {
+        id: '4k-no-seek',
+        addonId: 'pengu',
+        addonName: 'PenguPlay',
+        name: 'Pengu 4K NoSeek',
+        title: 'Movie 2160p',
+        kind: 'direct' as const,
+        url: 'https://cdn.example.com/4k.mkv',
+        qualityScore: 2160,
+        qualityBadge: '4K UHD',
+        supportsByteRange: false,
+        serverStatusBadge: 'No Seek · 200',
+      },
+      {
+        id: '720p-seekable',
+        addonId: 'plavio',
+        addonName: 'PlavioHD',
+        name: 'Plavio 720p',
+        title: 'Movie 720p',
+        kind: 'direct' as const,
+        url: 'https://pixeldrain.dev/api/file/720p',
+        qualityScore: 720,
+        qualityBadge: '720p HD',
+        supportsByteRange: true,
+      },
+      {
+        id: '1080p-seekable',
+        addonId: 'cnc',
+        addonName: 'CNCVerse · English & 4K',
+        name: 'CNC 1080p',
+        title: 'Movie 1080p',
+        kind: 'direct' as const,
+        url: 'https://pixeldrain.dev/api/file/1080p',
+        qualityScore: 1080,
+        qualityBadge: '1080p FHD',
+        supportsByteRange: true,
+      },
+      {
+        id: 'external-mirror',
+        addonId: '1click',
+        addonName: '1ClickStream',
+        name: 'VegaMovies External',
+        title: 'External Page',
+        kind: 'external' as const,
+        externalUrl: 'https://example.com/watch',
+        qualityScore: 0,
+        qualityBadge: 'EXTERNAL',
+      },
+      {
+        id: '1080p-gdocs-noseek',
+        addonId: 'hdhub',
+        addonName: 'HdHub',
+        name: 'GDocs 1080p',
+        title: 'Movie 1080p',
+        kind: 'direct' as const,
+        url: 'https://video-downloads.googleusercontent.com/abc',
+        qualityScore: 1080,
+        qualityBadge: '1080p FHD',
+      },
+    ];
+
+    expect(isNoSeekStream(mixedStreams[0]!)).toBe(true);
+    expect(isNoSeekStream(mixedStreams[2]!)).toBe(false);
+    expect(isNoSeekStream(mixedStreams[4]!)).toBe(true);
+
+    const ordered = sortStreamsByDecreasingQuality(mixedStreams);
+    expect(ordered.map((s) => s.id)).toEqual([
+      '1080p-seekable',
+      '720p-seekable',
+      'external-mirror',
+      '4k-no-seek',
+      '1080p-gdocs-noseek',
+    ]);
+
+    // Also verify markStreamNoSeekInCache persists No Seek across applyCachedServerHealth waves
+    const runtimeDiscoveredUrl = 'https://mirror.example.com/runtime-http200-only.mkv';
+    markStreamNoSeekInCache(runtimeDiscoveredUrl);
+    const hydrated = applyCachedServerHealth([
+      {
+        id: 'runtime-4k-discovered-noseek',
+        addonId: 'movies4u',
+        addonName: 'Movies4u',
+        name: 'Movies4u 4K',
+        title: 'RRR 2160p',
+        kind: 'direct' as const,
+        url: runtimeDiscoveredUrl,
+        qualityScore: 2160,
+        qualityBadge: '4K UHD',
+      },
+      mixedStreams[1]!,
+    ]);
+    expect(hydrated.map((s) => s.id)).toEqual([
+      '720p-seekable',
+      'runtime-4k-discovered-noseek',
+    ]);
+    expect(hydrated[1]?.supportsByteRange).toBe(false);
+    expect(hydrated[1]?.serverStatusBadge).toBe('No Seek · 200');
+  });
+});

@@ -1603,18 +1603,45 @@ export const App: React.FC = () => {
         incomingList: StremioStreamItem[],
       ): StremioStreamItem[] => {
         const cleanIncoming = incomingList.filter((s) => s.kind !== 'youtube');
-        if (prevList.length === 0) return cleanIncoming;
+        if (prevList.length === 0) return sortStreamsByDecreasingQuality(cleanIncoming);
         const measuredById = new Map<string, StremioStreamItem>();
         for (const p of prevList) {
-          if (p.serverStatusBadge || p.isTopResponsive || p.ttfbMs !== undefined) {
+          if (
+            p.serverStatusBadge ||
+            p.isTopResponsive ||
+            p.ttfbMs !== undefined ||
+            p.supportsByteRange === false
+          ) {
             measuredById.set(p.id, p);
           }
         }
-        if (measuredById.size === 0) return cleanIncoming;
+        if (measuredById.size === 0) return sortStreamsByDecreasingQuality(cleanIncoming);
         const merged = cleanIncoming
           .map((itemStream) => {
             const measured = measuredById.get(itemStream.id);
-            return measured ? { ...itemStream, ...measured } : itemStream;
+            if (!measured) return itemStream;
+            const forceNoSeek =
+              measured.supportsByteRange === false || itemStream.supportsByteRange === false;
+            return {
+              ...itemStream,
+              ttfbMs: measured.ttfbMs ?? itemStream.ttfbMs,
+              speedMbps: measured.speedMbps ?? itemStream.speedMbps,
+              responsivenessScore:
+                measured.responsivenessScore ?? itemStream.responsivenessScore,
+              serverStatusBadge: forceNoSeek
+                ? measured.serverStatusBadge && /no\s*seek/i.test(measured.serverStatusBadge)
+                  ? measured.serverStatusBadge
+                  : itemStream.serverStatusBadge && /no\s*seek/i.test(itemStream.serverStatusBadge)
+                    ? itemStream.serverStatusBadge
+                    : 'No Seek · 200'
+                : measured.serverStatusBadge ?? itemStream.serverStatusBadge,
+              isTopResponsive: measured.isTopResponsive ?? itemStream.isTopResponsive,
+              unreachable: measured.unreachable ?? itemStream.unreachable,
+              supportsByteRange: forceNoSeek
+                ? false
+                : measured.supportsByteRange ?? itemStream.supportsByteRange,
+              resolvedDirectUrl: measured.resolvedDirectUrl ?? itemStream.resolvedDirectUrl,
+            };
           })
           .filter((s) => !isOfflineStream(s));
         return sortStreamsByDecreasingQuality(merged);
@@ -1639,7 +1666,9 @@ export const App: React.FC = () => {
             rankStreamsByResponsiveness(initialWave)
               .then((rankedWave) => {
                 setDossierStreams((prev) =>
-                  mergeIncomingWithMeasured(rankedWave, prev.length > 0 ? prev : rankedWave),
+                  prev.length > 0
+                    ? mergeIncomingWithMeasured(prev, mergeIncomingWithMeasured(rankedWave, prev))
+                    : rankedWave,
                 );
               })
               .catch(() => {});
@@ -1663,7 +1692,9 @@ export const App: React.FC = () => {
           setDossierBenchmarkingServers(true);
           rankStreamsByResponsiveness(finalSorted)
             .then(async (ranked) => {
-              setDossierStreams((prev) => (prev.length > 0 ? ranked : prev));
+              setDossierStreams((prev) =>
+                prev.length > 0 ? mergeIncomingWithMeasured(prev, ranked) : ranked,
+              );
 
               const topUnpinged = ranked
                 .filter(
@@ -1678,44 +1709,51 @@ export const App: React.FC = () => {
               if (topUnpinged.length > 0) {
                 const metricsMap = await pingStreamBatch(topUnpinged);
                 if (metricsMap.size > 0) {
-                  finalVerified = ranked
-                    .map((s) => {
-                      const m = metricsMap.get(s.id);
-                      if (!m) return s;
-                      const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
-                        (m.statusBadge || '').trim(),
-                      );
-                      return {
-                        ...s,
-                        ttfbMs: m.ttfbMs,
-                        speedMbps: m.speedMbps || s.speedMbps,
-                        responsivenessScore: m.responsivenessScore || s.responsivenessScore,
-                        serverStatusBadge: m.statusBadge,
-                        unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
-                        resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
-                      };
-                    })
-                    .filter((s) => !isOfflineStream(s));
+                  finalVerified = sortStreamsByDecreasingQuality(
+                    ranked
+                      .map((s) => {
+                        const m = metricsMap.get(s.id);
+                        if (!m) return s;
+                        const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
+                          (m.statusBadge || '').trim(),
+                        );
+                        return {
+                          ...s,
+                          ttfbMs: m.ttfbMs,
+                          speedMbps: m.speedMbps || s.speedMbps,
+                          responsivenessScore: m.responsivenessScore || s.responsivenessScore,
+                          serverStatusBadge: m.statusBadge,
+                          unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
+                          supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
+                          resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
+                        };
+                      })
+                      .filter((s) => !isOfflineStream(s)),
+                  );
                   setDossierStreams((prev) =>
                     prev.length > 0
-                      ? prev
-                          .map((s) => {
-                            const m = metricsMap.get(s.id);
-                            if (!m) return s;
-                            const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
-                              (m.statusBadge || '').trim(),
-                            );
-                            return {
-                              ...s,
-                              ttfbMs: m.ttfbMs,
-                              speedMbps: m.speedMbps || s.speedMbps,
-                              responsivenessScore: m.responsivenessScore || s.responsivenessScore,
-                              serverStatusBadge: m.statusBadge,
-                              unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
-                              resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
-                            };
-                          })
-                          .filter((s) => !isOfflineStream(s))
+                      ? sortStreamsByDecreasingQuality(
+                          prev
+                            .map((s) => {
+                              const m = metricsMap.get(s.id);
+                              if (!m) return s;
+                              const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
+                                (m.statusBadge || '').trim(),
+                              );
+                              return {
+                                ...s,
+                                ttfbMs: m.ttfbMs,
+                                speedMbps: m.speedMbps || s.speedMbps,
+                                responsivenessScore:
+                                  m.responsivenessScore || s.responsivenessScore,
+                                serverStatusBadge: m.statusBadge,
+                                unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
+                                supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
+                                resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
+                              };
+                            })
+                            .filter((s) => !isOfflineStream(s)),
+                        )
                       : finalVerified,
                   );
                 }
@@ -5609,6 +5647,8 @@ export const App: React.FC = () => {
                         <div
                           key={st.id}
                           className="dossier-stream-row"
+                          role="button"
+                          tabIndex={0}
                           style={{ cursor: 'pointer', opacity: st.unreachable ? 0.55 : 1 }}
                           onClick={() => {
                             if (st.kind === 'external' && st.externalUrl) {
@@ -5625,6 +5665,25 @@ export const App: React.FC = () => {
                               resumePos,
                               currentStreams,
                             );
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              if (st.kind === 'external' && st.externalUrl) {
+                                window.open(st.externalUrl, '_blank', 'noopener,noreferrer');
+                                return;
+                              }
+                              const target = dossierItem;
+                              const currentStreams = [...dossierStreams];
+                              const resumePos = progressMap[target.id]?.positionSec ?? 0;
+                              requestScreeningFromDossier(
+                                target,
+                                undefined,
+                                st,
+                                resumePos,
+                                currentStreams,
+                              );
+                            }
                           }}
                         >
                           <div style={{ flex: 1, minWidth: 0 }}>

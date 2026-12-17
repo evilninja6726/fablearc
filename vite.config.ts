@@ -2040,8 +2040,9 @@ export function registerStreamzApiMiddlewares(
         return;
       }
 
+      const forceFresh = urlObj.searchParams.get('fresh') === '1';
       const probeCacheKey = `probe:${rawStreamUrl}`;
-      const cachedProbe = globalCache.getSync<MediaProbeResult>(probeCacheKey);
+      const cachedProbe = forceFresh ? undefined : globalCache.getSync<MediaProbeResult>(probeCacheKey);
       let data: MediaProbeResult;
       let cacheStatus: string;
 
@@ -2126,10 +2127,13 @@ export function registerStreamzApiMiddlewares(
             });
           });
           cacheStatus = 'MISS';
+          const isEphemeralGoogleToken = resolvedUrl
+            .toLowerCase()
+            .includes('googleusercontent.com');
           if (data.durationSec > 0 || data.audioTracks.length > 0) {
-            globalCache.setSync(probeCacheKey, data, 1800);
+            globalCache.setSync(probeCacheKey, data, isEphemeralGoogleToken ? 90 : 1800);
           } else if (data.unreachable) {
-            globalCache.setSync(probeCacheKey, data, 300);
+            globalCache.setSync(probeCacheKey, data, isEphemeralGoogleToken ? 60 : 300);
           }
         }
       }
@@ -2263,7 +2267,14 @@ export function registerStreamzApiMiddlewares(
                 responsivenessScore,
                 statusBadge,
               };
-              globalCache.setSync(cacheKey, fastPingRes, 900);
+              const isEphemeralGoogleToken = resolvedUrl
+                .toLowerCase()
+                .includes('googleusercontent.com');
+              globalCache.setSync(
+                cacheKey,
+                fastPingRes,
+                isEphemeralGoogleToken ? 90 : 900,
+              );
               return fastPingRes;
             }
 
@@ -2525,7 +2536,10 @@ export function registerStreamzApiMiddlewares(
               responsivenessScore,
               statusBadge,
             };
-            globalCache.setSync(cacheKey, okRes, 900);
+            const isEphemeralGoogleToken = resolvedUrl
+              .toLowerCase()
+              .includes('googleusercontent.com');
+            globalCache.setSync(cacheKey, okRes, isEphemeralGoogleToken ? 90 : 900);
             return okRes;
           } catch {
             const elapsed = Date.now() - startAt;

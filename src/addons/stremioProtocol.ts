@@ -321,11 +321,857 @@ export function extractStreamQualityInfo(
 }
 
 /**
- * Sorts Stremio streams first by quality, then by multi-audio priority:
+ * Returns true if a stream is known to not support HTTP 206 byte-range seeking (`No Seek · 200`).
+ */
+export function isNoSeekStream(
+  stream: Pick<
+    StremioStreamItem,
+    'supportsByteRange' | 'serverStatusBadge' | 'url' | 'resolvedDirectUrl'
+  >,
+): boolean {
+  if (stream.supportsByteRange === false) return true;
+  if (/no\s*seek/i.test(stream.serverStatusBadge || '')) return true;
+  const urlLower = (stream.url || '').toLowerCase();
+  const resolvedLower = (stream.resolvedDirectUrl || '').toLowerCase();
+  return (
+    urlLower.includes('video-downloads.googleusercontent.com') ||
+    resolvedLower.includes('video-downloads.googleusercontent.com')
+  );
+}
+
+const NUMBER_WORD_TO_DIGIT: Record<string, string> = {
+  one: '1',
+  two: '2',
+  three: '3',
+  four: '4',
+  five: '5',
+  six: '6',
+  seven: '7',
+  eight: '8',
+  nine: '9',
+  ten: '10',
+};
+
+const ROMAN_SEQUEL_TO_DIGIT: Record<string, string> = {
+  ii: '2',
+  iii: '3',
+  iv: '4',
+  vi: '6',
+  vii: '7',
+  viii: '8',
+  ix: '9',
+};
+
+const TITLE_STOP_WORDS = new Set(['the', 'a', 'an', 'of', 'and']);
+
+const EDITION_OR_NOISE_WORDS = new Set([
+  'aka',
+  'extended',
+  'uncut',
+  'unrated',
+  'remastered',
+  'directors',
+  'director',
+  'cut',
+  'final',
+  'imax',
+  'edition',
+  'special',
+  'theatrical',
+  'anniversary',
+  'collector',
+  'collectors',
+  'ultimate',
+  'dubbed',
+  'org',
+  'original',
+  'full',
+  'movie',
+  'film',
+  'series',
+  'complete',
+  'january',
+  'february',
+  'march',
+  'april',
+  'june',
+  'july',
+  'august',
+  'september',
+  'october',
+  'november',
+  'december',
+  'jan',
+  'feb',
+  'mar',
+  'apr',
+  'jun',
+  'jul',
+  'aug',
+  'sep',
+  'sept',
+  'oct',
+  'nov',
+  'dec',
+]);
+
+const GENERIC_SERVER_ONLY_WORDS = new Set([
+  'auto',
+  'hls',
+  'direct',
+  'server',
+  'fast',
+  'cloud',
+  'fastcloud',
+  'stream',
+  'play',
+  'player',
+  'link',
+  'mirror',
+  'source',
+  'cdn',
+  'index',
+  'worker',
+  'workers',
+  'pixeldrain',
+  'hub',
+  'hubcloud',
+  'bridge',
+  'provider',
+  'gdflix',
+  'gdrive',
+  'fsl',
+  'fsldownload',
+  'vcloud',
+  'filepress',
+  'gofile',
+  'bunny',
+  'pengu',
+  'penguplay',
+  'hdhub',
+  'hdhub4u',
+  'cncverse',
+  'plavio',
+  'plaviohd',
+  'abyssus',
+  'desiflix',
+  '1clickstream',
+  'webstreamr',
+  '111477',
+  'vegamovies',
+  'movies4u',
+  'moviesmod',
+  'katmoviehd',
+  'uhdmovies',
+  'bolly4u',
+  'cinevood',
+  'torbox',
+  'realdebrid',
+  'alldebrid',
+  'debrid',
+  'cached',
+  'instant',
+  'download',
+  'video',
+  'file',
+  'media',
+  'master',
+  'playlist',
+  '4k',
+  'uhd',
+  'fhd',
+  'hd',
+  'sd',
+  'hdr',
+  'hdr10',
+  'dv',
+  'dovi',
+  'hevc',
+  'x264',
+  'x265',
+  'h264',
+  'h265',
+  'avc',
+  'av1',
+  '10bit',
+  '8bit',
+  'atmos',
+  'ddp',
+  'dd',
+  'eac3',
+  'ac3',
+  'aac',
+  'flac',
+  'truehd',
+  'dts',
+  'opus',
+  'gb',
+  'gib',
+  'mb',
+  'mib',
+  'kbps',
+  'mbps',
+  'gbps',
+  'cf',
+  'r2',
+  'seeders',
+  'peers',
+  'size',
+  'quality',
+  'hindi',
+  'english',
+  'tamil',
+  'telugu',
+  'malayalam',
+  'kannada',
+  'spanish',
+  'french',
+  'german',
+  'japanese',
+  'korean',
+  'indian',
+  'ott',
+  'anime',
+  'multi',
+  'dual',
+  'audio',
+  'sub',
+  'subs',
+  'esub',
+  'esubs',
+  'm3u8',
+  'mp4',
+  'mkv',
+]);
+
+const GENERIC_URL_BASENAME_STEMS = new Set([
+  'video',
+  'download',
+  'stream',
+  'play',
+  'player',
+  'file',
+  'media',
+  'movie',
+  'episode',
+  'master',
+  'playlist',
+  'index',
+  'chunk',
+  'output',
+  'encoded',
+  'source',
+]);
+
+function normalizeTitleTokens(rawTitle: string): string[] {
+  const foldedAscii = rawTitle
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ß/g, 'ss')
+    .replace(/æ/gi, 'ae')
+    .replace(/œ/gi, 'oe')
+    .replace(/ø/gi, 'o')
+    .replace(/ł/gi, 'l');
+
+  const collapsedAcronyms = foldedAscii
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/\b([a-z])\.(?=[a-z]\b|\s|$)/g, '$1')
+    .replace(/['’`]/g, '');
+
+  const rawWords = collapsedAcronyms
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  return rawWords.map((w, idx) => {
+    if (NUMBER_WORD_TO_DIGIT[w]) {
+      return NUMBER_WORD_TO_DIGIT[w]!;
+    }
+    if (idx > 0 && ROMAN_SEQUEL_TO_DIGIT[w]) {
+      return ROMAN_SEQUEL_TO_DIGIT[w]!;
+    }
+    return w;
+  });
+}
+
+function parseExplicitSeasonEpisodes(text: string): {
+  seasons: number[];
+  episodeRanges: Array<[number, number]>;
+  hasSeriesMarker: boolean;
+} {
+  const seasons = new Set<number>();
+  const episodeRanges: Array<[number, number]> = [];
+  let hasSeriesMarker = false;
+
+  // 1. Standard S01E02, S01E01-E03, S01E01-02, S1.E2, S01_E02
+  const sxeRegex =
+    /(?:^|[^a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,3})(?:[\s._-]*(?:-|to)[\s._-]*e?(\d{1,3}))?(?=$|[^a-z0-9])/gi;
+  let match: RegExpExecArray | null;
+  while ((match = sxeRegex.exec(text)) !== null) {
+    const sNum = Number(match[1]);
+    const eStart = Number(match[2]);
+    const eEnd = match[3] ? Number(match[3]) : eStart;
+    if (sNum > 0 && sNum <= 60) {
+      hasSeriesMarker = true;
+      seasons.add(sNum);
+      episodeRanges.push([Math.min(eStart, eEnd), Math.max(eStart, eEnd)]);
+    }
+  }
+
+  // 2. 1x02 format (guarding against 1920x1080 or 2x speed)
+  const nxmRegex = /(?:^|[\s([._-])(\d{1,2})x(\d{2,3})(?=$|[\s)\]._,-])/gi;
+  while ((match = nxmRegex.exec(text)) !== null) {
+    const sNum = Number(match[1]);
+    const eNum = Number(match[2]);
+    if (sNum > 0 && sNum <= 50 && eNum <= 500 && !(sNum >= 10 && eNum >= 100)) {
+      hasSeriesMarker = true;
+      seasons.add(sNum);
+      episodeRanges.push([eNum, eNum]);
+    }
+  }
+
+  // 3. Explicit "Season 1", "S01 Complete", "Episode 04", "Ep 04"
+  const seasonWordRegex = /\bseason[\s._-]*(\d{1,2})\b/gi;
+  while ((match = seasonWordRegex.exec(text)) !== null) {
+    const sNum = Number(match[1]);
+    if (sNum > 0 && sNum <= 60) {
+      hasSeriesMarker = true;
+      seasons.add(sNum);
+    }
+  }
+
+  const standaloneSRegex = /(?:^|[\s([._-])s(\d{2})(?=[\s)\]._-]+(?:complete|1080p|2160p|720p|480p|web|bluray|dual|multi|hindi|eng))/gi;
+  while ((match = standaloneSRegex.exec(text)) !== null) {
+    const sNum = Number(match[1]);
+    if (sNum > 0 && sNum <= 60) {
+      hasSeriesMarker = true;
+      seasons.add(sNum);
+    }
+  }
+
+  const epWordRegex = /\b(?:episode|ep)[\s._-]*(\d{1,3})\b/gi;
+  while ((match = epWordRegex.exec(text)) !== null) {
+    const eNum = Number(match[1]);
+    if (eNum >= 0 && eNum <= 1500) {
+      hasSeriesMarker = true;
+      episodeRanges.push([eNum, eNum]);
+    }
+  }
+
+  return {
+    seasons: Array.from(seasons),
+    episodeRanges,
+    hasSeriesMarker,
+  };
+}
+
+function extractClaimedReleaseTitleAndYear(
+  candidateLine: string,
+  targetEmbeddedYears?: ReadonlySet<number>,
+): {
+  claimedTitle: string;
+  claimedYear: number | null;
+  hasReleaseTechAnchors: boolean;
+  hasMovieDiscAnchor: boolean;
+} {
+  // Strip emojis, leading bracketed uploader/site tags (e.g. "[HdHub4u]", "(Vegamovies)"), and file extensions
+  let line = candidateLine
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, ' ')
+    .replace(/\.(mkv|mp4|avi|webm|m4v|mov|ts)(\b|$)/gi, ' ')
+    .trim();
+
+  line = line
+    .replace(/^(?:\[[^\]]{1,32}\]|\([^)]{1,24}\)|www\.[a-z0-9.-]+\s*[-–|:]?\s*)+/gi, '')
+    .replace(
+      /^(?:hdhub4u(?:\.[a-z]+)?|vegamovies|bolly4u|katmoviehd|moviesmod|movies4u|uhdmovies|cinevood|desiflix)\s*[-–|:]\s*/i,
+      '',
+    )
+    .trim();
+
+  const hasReleaseTechAnchors =
+    /\b(2160p|1440p|1080p|720p|480p|4k|uhd|web[\s._-]*dl|webrip|bluray|blu[\s._-]*ray|brrip|bdrip|hdrip|dvdrip|remux|hevc|x264|x265|h\.?264|h\.?265|av1|ddp?\s*5\.?1|eac3|ac3|aac|atmos|dual[\s._-]*audio|multi[\s._-]*audio)\b/i.test(
+      line,
+    );
+  const hasMovieDiscAnchor =
+    /\b(bluray|blu[\s._-]*ray|brrip|bdrip|dvdrip|theatrical|imax)\b/i.test(line);
+
+  // Tokenize preserving positions so a movie whose own title is or contains a 4-digit year ("1917", "2012", "Wonder Woman 1984", "Scam 1992") keeps that year!
+  const cleaned = line.replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) {
+    return {
+      claimedTitle: '',
+      claimedYear: null,
+      hasReleaseTechAnchors: false,
+      hasMovieDiscAnchor: false,
+    };
+  }
+
+  const techStopRegex =
+    /^(?:s\d{1,2}e\d{1,3}|s\d{2}|e\d{2,3}|\d{1,2}x\d{2,3}|season|episode|ep|2160p|1440p|1080p|720p|576p|480p|360p|4k|uhd|fhd|hd|sd|ds4k|web|webdl|web-dl|webrip|bluray|blu-ray|brrip|bdrip|uhdrip|hdrip|hdtv|dvdrip|dvd|cam|hdcam|camrip|ts|telesync|remux|hevc|x264|x265|h264|h265|avc|av1|10bit|8bit|hdr|hdr10|dv|dovi|ddp?\d*|eac3|ac3|aac\d*|flac|truehd|dts|atmos|opus|dual|multi|hindi|english|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|spanish|french|german|japanese|korean|russian|italian|org|esub|esubs|msub|msubs|korsub|sub|subs|dubbed|uncensored|proper|repack|hq|hc|amzn|nf|dsnp|atvp|hmax|zee5|sonyliv|jiohotstar|torbox|realdebrid|alldebrid|cached)$/i;
+
+  const shortLangStopRegex =
+    /^(?:hin|eng|tam|tel|mal|kan|ben|mar|guj|pun|jap|jpn|kor|spa|fre|fra|ger|deu|ita|rus|chi|zho|ara|por)$/i;
+
+  const rawParts = cleaned.split(' ');
+  const titleParts: string[] = [];
+  const consumedTargetYears = new Set<number>();
+  let claimedYear: number | null = null;
+
+  for (let i = 0; i < rawParts.length; i++) {
+    const rawPart = rawParts[i]!;
+    const stripped = rawPart.replace(/^[^a-zA-Z0-9-]+|[^a-zA-Z0-9]+$/g, '');
+    if (!stripped) continue;
+
+    const nextStripped =
+      i + 1 < rawParts.length
+        ? rawParts[i + 1]!.replace(/^[^a-zA-Z0-9-]+|[^a-zA-Z0-9]+$/g, '')
+        : '';
+
+    // Detect 4-digit release year (1920..2039) ONLY after at least 1 title word has already been seen,
+    // unless that 4-digit number is itself part of the requested title (e.g. "Wonder Woman 1984", "Scam 1992", "Blade Runner 2049")!
+    if (titleParts.length > 0 && /^(19[2-9]\d|20[0-3]\d)$/.test(stripped)) {
+      const yr = Number(stripped);
+      const isParenthesizedReleaseYear = /^\(\d{4}\)$/.test(rawPart.trim());
+      if (
+        !isParenthesizedReleaseYear &&
+        targetEmbeddedYears?.has(yr) &&
+        !consumedTargetYears.has(yr)
+      ) {
+        consumedTargetYears.add(yr);
+        titleParts.push(rawPart);
+        continue;
+      }
+      claimedYear = yr;
+      break;
+    }
+
+    // Stop on split S3.E01 (`s3` followed by `e01`)
+    if (/^s\d{1,2}$/i.test(stripped) && /^e\d{1,3}$/i.test(nextStripped)) {
+      break;
+    }
+
+    if (techStopRegex.test(stripped)) {
+      break;
+    }
+
+    if (titleParts.length > 0 && shortLangStopRegex.test(stripped)) {
+      break;
+    }
+
+    // Stop if token is size like `2.4GB` / `850MB` or audio channel `5.1` / `7.1` after tech/audio
+    if (/^\d+(?:\.\d+)?(?:gb|gib|mb|mib|kbps|mbps)$/i.test(stripped)) {
+      break;
+    }
+
+    titleParts.push(rawPart);
+  }
+
+  // Also check if a parenthesized or trailing release year `(2024)` appeared after the cut point in the original line
+  if (claimedYear === null && titleParts.length > 0) {
+    const yearRegex = /(?:^|\s|[([._-])(19[2-9]\d|20[0-3]\d)(?=$|\s|[)\]._-])/g;
+    let ym: RegExpExecArray | null;
+    while ((ym = yearRegex.exec(cleaned)) !== null) {
+      const candidateYr = Number(ym[1]);
+      if (
+        String(candidateYr) !== titleParts[0]?.replace(/\D/g, '') &&
+        !consumedTargetYears.has(candidateYr)
+      ) {
+        claimedYear = candidateYr;
+        break;
+      }
+    }
+  }
+
+  return {
+    claimedTitle: titleParts.join(' ').trim(),
+    claimedYear,
+    hasReleaseTechAnchors,
+    hasMovieDiscAnchor,
+  };
+}
+
+function extractSequelMarkers(tokens: string[]): string[] {
+  const markers: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    const prev = i > 0 ? tokens[i - 1] : '';
+    // Ignore index 0 numeric titles like "300", "1917", "3 idiots"
+    if (i === 0) continue;
+    if (
+      /^(?:[2-9]|1[0-5])$/.test(tok) &&
+      prev !== 'apollo' &&
+      prev !== 'district' &&
+      prev !== 'ocean' &&
+      prev !== 'oceans' &&
+      prev !== 'area' &&
+      prev !== 'catch' &&
+      prev !== 'mile' &&
+      prev !== 'jump'
+    ) {
+      markers.push(tok);
+    } else if (tok === '1' && (prev === 'part' || prev === 'chapter' || prev === 'vol')) {
+      markers.push('part1');
+    }
+  }
+  return markers;
+}
+
+/**
+ * Validates that a candidate stream returned by an addon actually belongs to the requested movie or series episode.
+ * Filters out fuzzy-scraper collisions (different movie, wrong sequel/remake year, movie returned for TV series, or wrong SxxExx).
+ */
+export function isStreamMatchingRequestedMedia(params: {
+  mediaType: string;
+  videoId: string;
+  mediaItem?: Pick<StremioMediaItem, 'id' | 'imdbId' | 'name' | 'year' | 'releaseInfo'>;
+  streamName: string;
+  streamTitle: string;
+  streamDescription?: string;
+  hintFilename?: string;
+  streamUrl?: string;
+}): boolean {
+  const isSeries = params.mediaType === 'series';
+  const idParts = params.videoId.split(':');
+  const targetSeason =
+    isSeries && idParts.length >= 3 ? Number(idParts[idParts.length - 2]) : null;
+  const targetEpisode =
+    isSeries && idParts.length >= 3 ? Number(idParts[idParts.length - 1]) : null;
+
+  const targetImdbMatch = (params.mediaItem?.imdbId || params.videoId).match(/^(tt\d{5,10})/i);
+  const targetImdbId = targetImdbMatch ? targetImdbMatch[1]!.toLowerCase() : null;
+
+  let urlDecodedFilename = '';
+  if (params.streamUrl) {
+    try {
+      const parsedUrl = new URL(params.streamUrl);
+      const segments = parsedUrl.pathname.split('/').filter(Boolean);
+      const lastSeg = segments[segments.length - 1]
+        ? decodeURIComponent(segments[segments.length - 1]!)
+        : '';
+      if (/\.(mkv|mp4|avi|webm|m4v|mov)(\b|$)/i.test(lastSeg)) {
+        const stem = lastSeg.replace(/\.[a-z0-9]+$/i, '').trim();
+        const stemLower = stem.toLowerCase();
+        const isGenericStem =
+          GENERIC_URL_BASENAME_STEMS.has(stemLower) ||
+          /^(?:video|stream|file|download|play|media|chunk|part|index)[_-]?\d*$/i.test(stem) ||
+          (/^[a-z0-9_-]{6,}$/i.test(stem) && !/[._\s-]/.test(stem) && /\d/.test(stem)) ||
+          /^[a-f0-9_-]{12,}$/i.test(stem);
+        if (!isGenericStem) {
+          urlDecodedFilename = lastSeg;
+        }
+      }
+    } catch {
+      // ignore malformed URL
+    }
+  }
+
+  const combinedMeta = [
+    params.hintFilename || '',
+    params.streamTitle || '',
+    params.streamDescription || '',
+    urlDecodedFilename,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  // 1. Conflicting explicit IMDb ID check (`tt...`)
+  if (targetImdbId) {
+    const imdbMentions = `${combinedMeta}\n${params.streamUrl || ''}`.match(/\btt\d{6,10}\b/gi);
+    if (imdbMentions) {
+      for (const mention of imdbMentions) {
+        if (mention.toLowerCase() !== targetImdbId) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // 2. Season / Episode & Movie-vs-Series Cross-Type Enforcement
+  const epInfo = parseExplicitSeasonEpisodes(combinedMeta);
+  if (!isSeries) {
+    // Playing a Movie -> reject TV episode files (`S01E01`, `Season 1`, `Episode 2`) and TV Specials (`Tv Show`, `Web Series`)
+    if (epInfo.seasons.length > 0 || epInfo.episodeRanges.length > 0) {
+      return false;
+    }
+    if (
+      /\b(tv[\s._-]*show|web[\s._-]*series|mini[\s._-]*series|all[\s._-]*episodes)\b/i.test(
+        combinedMeta,
+      ) &&
+      !/\b(tv[\s._-]*show|series)\b/i.test(params.mediaItem?.name || '')
+    ) {
+      return false;
+    }
+  } else if (
+    targetSeason !== null &&
+    !Number.isNaN(targetSeason) &&
+    targetEpisode !== null &&
+    !Number.isNaN(targetEpisode)
+  ) {
+    if (epInfo.seasons.length > 0 && !epInfo.seasons.includes(targetSeason)) {
+      return false;
+    }
+    if (
+      epInfo.episodeRanges.length > 0 &&
+      !epInfo.episodeRanges.some(([startEp, endEp]) => targetEpisode >= startEp && targetEpisode <= endEp)
+    ) {
+      return false;
+    }
+  }
+
+  // 3. Target Title, Sequel & Release Year Validation (when `mediaItem.name` is known)
+  const targetName = (params.mediaItem?.name || '').trim();
+  if (!targetName) {
+    return true;
+  }
+
+  const targetTokens = normalizeTitleTokens(targetName);
+  // Keep ALL non-article words of `targetName` (never strip words like "final", "cut", "movie", "november" when they belong to the title itself!)
+  const targetCoreTokens = targetTokens.filter((t) => !TITLE_STOP_WORDS.has(t));
+  if (targetCoreTokens.length === 0) {
+    return true;
+  }
+  const targetCoreSet = new Set(targetCoreTokens);
+  const targetEmbeddedYears = new Set<number>();
+  for (const tok of targetTokens) {
+    if (/^(19\d{2}|20\d{2})$/.test(tok)) {
+      targetEmbeddedYears.add(Number(tok));
+    }
+  }
+
+  const rawYearText = `${params.mediaItem?.year || ''} ${params.mediaItem?.releaseInfo || ''}`;
+  const yearMatches = rawYearText.match(/\b(19[2-9]\d|20[0-3]\d)\b/g);
+  const targetStartYear = yearMatches && yearMatches.length > 0 ? Number(yearMatches[0]) : null;
+
+  // Inspect ALL candidate lines (handling multi-line Stremio descriptions like Line 1: "⚡ TorBox · 4K", Line 2: "Dune.Part.Two.2024.2160p.mkv")
+  interface CandidateLineEntry {
+    line: string;
+    authoritativeFile: boolean;
+  }
+  const candidateEntries: CandidateLineEntry[] = [];
+  if (params.hintFilename?.trim()) {
+    candidateEntries.push({ line: params.hintFilename.trim(), authoritativeFile: true });
+  }
+  if (urlDecodedFilename) {
+    candidateEntries.push({ line: urlDecodedFilename, authoritativeFile: true });
+  }
+  for (const rawLine of `${params.streamTitle}\n${params.streamDescription || ''}`.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (trimmed) {
+      candidateEntries.push({ line: trimmed, authoritativeFile: false });
+    }
+  }
+
+  interface ParsedClaimedCandidate {
+    tokens: string[];
+    claimedYear: number | null;
+    hasReleaseTechAnchors: boolean;
+    hasMovieDiscAnchor: boolean;
+    isAnchoredReleaseLine: boolean;
+    authoritativeFile: boolean;
+  }
+
+  const parsedCandidates: ParsedClaimedCandidate[] = [];
+
+  for (const entry of candidateEntries) {
+    const extracted = extractClaimedReleaseTitleAndYear(entry.line, targetEmbeddedYears);
+    if (!extracted.claimedTitle) continue;
+    const rawTokens = normalizeTitleTokens(extracted.claimedTitle);
+    const nonGeneric = rawTokens.filter(
+      (t) =>
+        !GENERIC_SERVER_ONLY_WORDS.has(t) &&
+        !/provider$/i.test(t) &&
+        !/^\d+p$/i.test(t) &&
+        !/^\d+(?:\.\d+)?(?:gb|gib|mb|mib|kbps|mbps|gbps)$/i.test(t) &&
+        !(t.length <= 2 && /^\d+$/.test(t) && rawTokens[0] === 'server'),
+    );
+    // Ignore pure server/badge lines like "Server 1", "⚡ TorBox · Cached · 4K HDR", "Hindi + English"
+    if (nonGeneric.length === 0) continue;
+    // Ignore hash/ID filenames like "a8f92c1b9e" or "tt6156584"
+    if (
+      nonGeneric.length === 1 &&
+      (/^tt\d{5,10}$/i.test(nonGeneric[0]!) ||
+        (/^[a-z0-9]{8,}$/i.test(nonGeneric[0]!) && /\d/.test(nonGeneric[0]!)))
+    ) {
+      continue;
+    }
+
+    const lineEpInfo = parseExplicitSeasonEpisodes(entry.line);
+    const isAnchoredReleaseLine =
+      entry.authoritativeFile ||
+      extracted.hasReleaseTechAnchors ||
+      extracted.claimedYear !== null ||
+      lineEpInfo.hasSeriesMarker ||
+      /[._]{2,}|\.[a-zA-Z0-9]{2,}\.[a-zA-Z0-9]{2,}/.test(entry.line);
+
+    parsedCandidates.push({
+      tokens: rawTokens,
+      claimedYear: extracted.claimedYear,
+      hasReleaseTechAnchors: extracted.hasReleaseTechAnchors,
+      hasMovieDiscAnchor: extracted.hasMovieDiscAnchor,
+      isAnchoredReleaseLine,
+      authoritativeFile: entry.authoritativeFile,
+    });
+  }
+
+  // Generic server label with no embedded movie/series title (e.g. "1ClickStream · Auto HLS") -> safe to keep
+  if (parsedCandidates.length === 0) {
+    return true;
+  }
+
+  const targetSequels = extractSequelMarkers(targetTokens).filter((m) => m !== 'part1');
+
+  const doesTokenSegmentMatchTarget = (segmentTokens: string[]): boolean => {
+    const claimedSequels = extractSequelMarkers(segmentTokens).filter((m) => m !== 'part1');
+    if (targetSequels.length > 0) {
+      for (const reqSeq of targetSequels) {
+        if (!segmentTokens.includes(reqSeq)) {
+          return false;
+        }
+      }
+    } else if (claimedSequels.length > 0) {
+      return false;
+    }
+
+    const segCoreTokens = segmentTokens.filter(
+      (t) =>
+        !TITLE_STOP_WORDS.has(t) &&
+        (targetCoreSet.has(t) ||
+          (!EDITION_OR_NOISE_WORDS.has(t) && !/^\d{1,2}(?:st|nd|rd|th)$/i.test(t))),
+    );
+    if (segCoreTokens.length === 0) return false;
+
+    const stripOptionalPartOne = (arr: string[]) =>
+      arr.filter((tok, idx, list) => {
+        if (
+          targetSequels.length === 0 &&
+          claimedSequels.length === 0 &&
+          ((tok === 'part' && list[idx + 1] === '1') ||
+            (tok === '1' && list[idx - 1] === 'part'))
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+    const targetCoreNormalized = stripOptionalPartOne(targetCoreTokens);
+    const claimedCoreFiltered = stripOptionalPartOne(segCoreTokens);
+
+    const uniqueTargetCore = Array.from(
+      new Set(targetCoreNormalized.length > 0 ? targetCoreNormalized : targetCoreTokens),
+    );
+    const claimedSet = new Set(claimedCoreFiltered);
+    let matchedCount = 0;
+    for (const tok of uniqueTargetCore) {
+      if (claimedSet.has(tok)) {
+        matchedCount += 1;
+      }
+    }
+
+    if (uniqueTargetCore.length === 1) {
+      // Single-word core title (e.g. "Snowpiercer", "Dune", "The Odyssey", "Venom", "1917"):
+      // Require exact single core word (edition/noise words like IMAX/Extended/Remastered are already stripped above)
+      // so "Dune Prophecy", "Venom Carnage", and "Space Odyssey" are cleanly rejected!
+      const uniqueClaimedCore = Array.from(claimedSet);
+      return matchedCount === 1 && uniqueClaimedCore.length === 1;
+    }
+
+    if (uniqueTargetCore.length === 2) {
+      if (matchedCount < 2) return false;
+      if (claimedCoreFiltered.length > 4) return false;
+      return true;
+    }
+
+    // 3+ core words: require primary word + >= 75% token overlap
+    const requiredMatches = Math.ceil(uniqueTargetCore.length * 0.75);
+    if (matchedCount < requiredMatches) {
+      return false;
+    }
+    if (!claimedSet.has(uniqueTargetCore[0]!)) {
+      return false;
+    }
+    return true;
+  };
+
+  const doesCandidateMatchMedia = (cand: ParsedClaimedCandidate): boolean => {
+    // 3A. Series vs Feature Film Guard (e.g. Snowpiercer 2013 BluRay movie returned for Snowpiercer 2020 TV series)
+    if (isSeries) {
+      if (
+        !epInfo.hasSeriesMarker &&
+        cand.claimedYear !== null &&
+        targetStartYear !== null &&
+        cand.claimedYear < targetStartYear - 1
+      ) {
+        return false;
+      }
+      if (
+        !epInfo.hasSeriesMarker &&
+        ((cand.hasMovieDiscAnchor && cand.hasReleaseTechAnchors) ||
+          (cand.hasReleaseTechAnchors &&
+            targetEpisode !== null &&
+            targetEpisode > 1 &&
+            cand.claimedYear !== null))
+      ) {
+        return false;
+      }
+    } else if (
+      // 3B. Movie Release Year Guard (allow ±1 year for festival vs wide theatrical release)
+      targetStartYear !== null &&
+      cand.claimedYear !== null &&
+      Math.abs(cand.claimedYear - targetStartYear) > 1
+    ) {
+      return false;
+    }
+
+    // 3C. Support `AKA` dual-title releases ("RRR AKA Rise Roar Revolt") by checking each alias side cleanly
+    if (cand.tokens.includes('aka')) {
+      const akaSegments: string[][] = [];
+      let currentSeg: string[] = [];
+      for (const tok of cand.tokens) {
+        if (tok === 'aka') {
+          if (currentSeg.length > 0) akaSegments.push(currentSeg);
+          currentSeg = [];
+        } else {
+          currentSeg.push(tok);
+        }
+      }
+      if (currentSeg.length > 0) akaSegments.push(currentSeg);
+      if (akaSegments.some((seg) => doesTokenSegmentMatchTarget(seg))) {
+        return true;
+      }
+    }
+
+    return doesTokenSegmentMatchTarget(cand.tokens);
+  };
+
+  // Authoritative filename (`behaviorHints.filename` or media filename in URL) must match when present
+  const authoritativeCandidates = parsedCandidates.filter((c) => c.authoritativeFile);
+  if (authoritativeCandidates.length > 0) {
+    return authoritativeCandidates.every((c) => doesCandidateMatchMedia(c));
+  }
+
+  // Prefer lines with release anchors (resolution/codec/year/SxxExx/dot-separated filename) over decorative headers.
+  // Every anchored release line MUST match the target media so an echoed "RRR (2022)" header on Line 1
+  // can never mask a different scraped title like "New Year Celebrations With RRR 2022..." on Line 2!
+  const anchoredCandidates = parsedCandidates.filter((c) => c.isAnchoredReleaseLine);
+  if (anchoredCandidates.length > 0) {
+    return anchoredCandidates.every((c) => doesCandidateMatchMedia(c));
+  }
+
+  return isSeries
+    ? parsedCandidates.some((c) => doesCandidateMatchMedia(c))
+    : parsedCandidates.every((c) => doesCandidateMatchMedia(c));
+}
+
+/**
+ * Sorts Stremio streams first by seekability & quality, putting `No Seek` (`supportsByteRange === false`) streams at the very end:
  * 1. Non-promotional playable streams first (direct -> magnet -> youtube -> external)
- * 2. Decreasing resolution qualityScore (2160p/4K -> 1440p -> 1080p -> 720p -> 480p -> 360p)
- * 3. Multi-Audio / Dual-Audio priority within the same resolution tier (Multi-Audio -> Dual Audio -> Single Audio)
- * 4. Decreasing file size / bitrate within the same resolution & audio tier
+ * 2. Reachable streams before unreachable streams
+ * 3. Seekable byte-range streams first, `No Seek` (`supportsByteRange === false`) streams at the very end
+ * 4. Decreasing resolution qualityScore (2160p/4K -> 1440p -> 1080p -> 720p -> 480p -> 360p)
+ * 5. Multi-Audio / Dual-Audio priority within the same resolution tier
+ * 6. Decreasing file size / bitrate within the same resolution & audio tier
  */
 export function sortStreamsByDecreasingQuality(
   streams: StremioStreamItem[],
@@ -409,12 +1255,22 @@ export function sortStreamsByDecreasingQuality(
     const promoB = b.isPromo ? 1 : 0;
     if (promoA !== promoB) return promoA - promoB;
 
+    // Keep reachable streams above unreachable streams
+    const unreachA = a.unreachable ? 1 : 0;
+    const unreachB = b.unreachable ? 1 : 0;
+    if (unreachA !== unreachB) return unreachA - unreachB;
+
+    // Place all `No Seek` (`supportsByteRange === false`) streams at the VERY END of the server list
+    const noRangeA = isNoSeekStream(a) ? 1 : 0;
+    const noRangeB = isNoSeekStream(b) ? 1 : 0;
+    if (noRangeA !== noRangeB) return noRangeA - noRangeB;
+
     // Group playable video streams (direct) above external links
     const kindDiff = kindPriority[a.kind] - kindPriority[b.kind];
     if (kindDiff !== 0) return kindDiff;
 
     // 1. Strictly decreasing quality score (4K 2160 -> 1440 -> 1080 -> 720 -> 480 -> 360)
-    // Never allow a 1080p stream to be sorted above a 4K stream
+    // Never allow a 1080p stream to be sorted above a 4K stream within the same seekability group
     const scoreA = a.qualityScore ?? 0;
     const scoreB = b.qualityScore ?? 0;
     if (scoreB !== scoreA) return scoreB - scoreA;
@@ -429,25 +1285,6 @@ export function sortStreamsByDecreasingQuality(
       );
       if (catCmp !== 0) return catCmp;
     }
-
-    // 3. Within each Provider + Quality group, keep reachable & byte-range seekable streams above non-Range/Offline streams
-    const unreachA = a.unreachable ? 1 : 0;
-    const unreachB = b.unreachable ? 1 : 0;
-    if (unreachA !== unreachB) return unreachA - unreachB;
-
-    const noRangeA =
-      a.supportsByteRange === false ||
-      (a.url || '').toLowerCase().includes('video-downloads.googleusercontent.com') ||
-      (a.resolvedDirectUrl || '').toLowerCase().includes('video-downloads.googleusercontent.com')
-        ? 1
-        : 0;
-    const noRangeB =
-      b.supportsByteRange === false ||
-      (b.url || '').toLowerCase().includes('video-downloads.googleusercontent.com') ||
-      (b.resolvedDirectUrl || '').toLowerCase().includes('video-downloads.googleusercontent.com')
-        ? 1
-        : 0;
-    if (noRangeA !== noRangeB) return noRangeA - noRangeB;
 
     // 4. Priority to Multi-Audio (2) -> Dual-Audio (1) -> Single-Audio (0) within each Provider + Quality group
     const audioA = a.audioScore ?? (a.isMultiAudio ? 1 : 0);
@@ -1658,7 +2495,8 @@ export async function fetchStreamsFromAddons(
     .map((a) => a.manifest.id)
     .sort()
     .join(',');
-  const cacheKey = `${addonSignature}::${mediaType}::${videoId}`;
+  const titleKey = (mediaItem?.name || '').trim().toLowerCase();
+  const cacheKey = `${addonSignature}::${mediaType}::${videoId}::${titleKey}`;
 
   const cached = streamListCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
@@ -1848,11 +2686,28 @@ export async function fetchStreamsFromAddons(
               urlCheck.normalizedUrl &&
               !seenAddonUrls.has(urlCheck.normalizedUrl)
             ) {
+              if (
+                !isStreamMatchingRequestedMedia({
+                  mediaType,
+                  videoId,
+                  mediaItem,
+                  streamName: name,
+                  streamTitle: title,
+                  streamDescription: rawDesc,
+                  hintFilename,
+                  streamUrl: urlCheck.normalizedUrl,
+                })
+              ) {
+                return;
+              }
               seenAddonUrls.add(urlCheck.normalizedUrl);
               const normalizedProviderName = getStreamProviderCategory({
                 addonId: addon.manifest.id,
                 addonName: addon.manifest.name,
               });
+              const knownNoSeek = urlCheck.normalizedUrl
+                .toLowerCase()
+                .includes('video-downloads.googleusercontent.com');
               results.push({
                 id: `${addon.manifest.id}-${videoId}-direct-${idx}`,
                 addonId: addon.manifest.id,
@@ -1864,6 +2719,12 @@ export async function fetchStreamsFromAddons(
                 isHls: /\.m3u8(\?|$)|\/hls\/|\/playlist\//i.test(
                   urlCheck.normalizedUrl,
                 ),
+                ...(knownNoSeek
+                  ? {
+                      supportsByteRange: false,
+                      serverStatusBadge: 'No Seek · 200',
+                    }
+                  : {}),
                 ...qualityInfo,
               });
             }
@@ -1873,6 +2734,20 @@ export async function fetchStreamsFromAddons(
               allowExplicitLanMediaServer: false,
             });
             if (extCheck.allowed && extCheck.normalizedUrl) {
+              if (
+                !isStreamMatchingRequestedMedia({
+                  mediaType,
+                  videoId,
+                  mediaItem,
+                  streamName: name,
+                  streamTitle: title,
+                  streamDescription: rawDesc,
+                  hintFilename,
+                  streamUrl: extCheck.normalizedUrl,
+                })
+              ) {
+                return;
+              }
               results.push({
                 id: `${addon.manifest.id}-${videoId}-ext-${idx}`,
                 addonId: addon.manifest.id,
@@ -1895,9 +2770,12 @@ export async function fetchStreamsFromAddons(
 
     const sorted = sortStreamsByDecreasingQuality(results);
     if (sorted.length > 0) {
+      const hasEphemeralGoogleStream = sorted.some((s) =>
+        (s.url || '').toLowerCase().includes('googleusercontent.com'),
+      );
       streamListCache.set(cacheKey, {
         data: sorted,
-        expiresAt: Date.now() + 5 * 60 * 1000,
+        expiresAt: Date.now() + (hasEphemeralGoogleStream ? 90_000 : 5 * 60 * 1000),
       });
     }
     return applyCachedServerHealth(sorted);
@@ -2154,14 +3032,21 @@ export async function probeMediaStream(
         ...data,
         audioTracks: sortAudioTracksByLanguagePriority(data.audioTracks),
       };
+      const isEphemeralGoogleProbe =
+        streamUrl.toLowerCase().includes('googleusercontent.com') ||
+        Boolean(
+          normalized.resolvedUrl &&
+            normalized.resolvedUrl.toLowerCase().includes('googleusercontent.com'),
+        );
+      const probeTtlMs = isEphemeralGoogleProbe ? 90_000 : 10 * 60 * 1000;
       clientProbeCache.set(streamUrl, {
         data: normalized,
-        expiresAt: Date.now() + 10 * 60 * 1000,
+        expiresAt: Date.now() + probeTtlMs,
       });
       if (normalized.resolvedUrl) {
         clientProbeCache.set(normalized.resolvedUrl, {
           data: normalized,
-          expiresAt: Date.now() + 10 * 60 * 1000,
+          expiresAt: Date.now() + probeTtlMs,
         });
       }
       warmBrowserCdnConnection(normalized.resolvedUrl || streamUrl);
@@ -2290,33 +3175,104 @@ export function markStreamOfflineInCache(streamUrl?: string | null): void {
 }
 
 /**
+ * Marks a stream URL as `No Seek · 200` (`supportsByteRange: false`) in the client health cache
+ * so every subsequent provider wave and Details/Player merge keeps it at the very end of the list.
+ */
+export function markStreamNoSeekInCache(
+  streamUrl?: string | null,
+  resolvedUrl?: string | null,
+): void {
+  if (!streamUrl) return;
+  const existing = clientServerHealthCache.get(streamUrl)?.metric;
+  const metric: ServerHealthMetric = {
+    id: existing?.id ?? streamUrl,
+    ok: existing?.ok ?? true,
+    unreachable: false,
+    isHttps: (resolvedUrl || streamUrl).startsWith('https://'),
+    supportsByteRange: false,
+    resolvedUrl: resolvedUrl || existing?.resolvedUrl || streamUrl,
+    ttfbMs: existing?.ttfbMs ?? 450,
+    speedMbps: existing?.speedMbps ?? 0,
+    responsivenessScore: existing?.responsivenessScore ?? 120,
+    statusBadge:
+      existing?.statusBadge && /no\s*seek/i.test(existing.statusBadge)
+        ? existing.statusBadge
+        : 'No Seek · 200',
+  };
+  const entry = {
+    metric,
+    expiresAt: Date.now() + 5 * 60 * 1000,
+  };
+  clientServerHealthCache.set(streamUrl, entry);
+  if (resolvedUrl && resolvedUrl !== streamUrl) {
+    clientServerHealthCache.set(resolvedUrl, entry);
+  }
+}
+
+/**
  * Layer 4 (Client-Side Ping & Resolution Cache):
- * Applies any cached server ping/health metrics synchronously and removes confirmed
- * Offline streams while keeping Slow / Timeout streams intact.
+ * Applies any cached server ping/health metrics synchronously, removes confirmed
+ * Offline streams while keeping Slow / Timeout streams intact, and enforces tail placement of `No Seek` streams.
  */
 export function applyCachedServerHealth(
   streams: StremioStreamItem[],
 ): StremioStreamItem[] {
   const now = Date.now();
-  return streams
+  const hydrated = streams
     .map((s) => {
-      if (!s.url) return s;
-      const cached = clientServerHealthCache.get(s.url);
-      if (!cached || cached.expiresAt <= now) return s;
+      const inherentNoSeek = isNoSeekStream(s);
+      const normalizedBase: StremioStreamItem = inherentNoSeek
+        ? {
+            ...s,
+            supportsByteRange: false,
+            serverStatusBadge:
+              s.serverStatusBadge && /no\s*seek/i.test(s.serverStatusBadge)
+                ? s.serverStatusBadge
+                : 'No Seek · 200',
+          }
+        : s;
+      if (!normalizedBase.url) return normalizedBase;
+      const cached =
+        clientServerHealthCache.get(normalizedBase.url) ??
+        (normalizedBase.resolvedDirectUrl
+          ? clientServerHealthCache.get(normalizedBase.resolvedDirectUrl)
+          : undefined);
+      if (!cached || cached.expiresAt <= now) {
+        return normalizedBase;
+      }
       const m = cached.metric;
       const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test((m.statusBadge || '').trim());
-      return {
-        ...s,
+      const mergedNoSeek =
+        inherentNoSeek ||
+        m.supportsByteRange === false ||
+        Boolean(
+          m.resolvedUrl &&
+            m.resolvedUrl.toLowerCase().includes('video-downloads.googleusercontent.com'),
+        );
+      const rawBadge = m.statusBadge || normalizedBase.serverStatusBadge;
+      const updated: StremioStreamItem = {
+        ...normalizedBase,
         ttfbMs: m.ttfbMs,
-        speedMbps: m.speedMbps || s.speedMbps,
-        responsivenessScore: m.responsivenessScore || s.responsivenessScore,
-        serverStatusBadge: m.statusBadge || s.serverStatusBadge,
+        speedMbps: m.speedMbps || normalizedBase.speedMbps,
+        responsivenessScore: m.responsivenessScore || normalizedBase.responsivenessScore,
+        serverStatusBadge:
+          mergedNoSeek && !isSlowTimeout && !/^(Offline|Blocked)$/i.test((rawBadge || '').trim())
+            ? rawBadge && /no\s*seek/i.test(rawBadge)
+              ? rawBadge
+              : 'No Seek · 200'
+            : rawBadge,
         unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
-        supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
-        resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
+        supportsByteRange: mergedNoSeek
+          ? false
+          : m.supportsByteRange ?? normalizedBase.supportsByteRange,
+        resolvedDirectUrl:
+          m.resolvedUrl || normalizedBase.resolvedDirectUrl || normalizedBase.url,
       };
+      return updated;
     })
     .filter((s) => !isOfflineStream(s));
+
+  return sortStreamsByDecreasingQuality(hydrated);
 }
 
 /**
@@ -2523,9 +3479,15 @@ export async function rankStreamsByResponsiveness(
     let bestStreamId: string | null = null;
     let bestCompositeScore = -Infinity;
 
+    const hasSeekableHealthyCandidate = annotated.some((s) => {
+      const m = metricById.get(s.id);
+      return Boolean(m && m.ok && !m.unreachable && m.isHttps && !isNoSeekStream(s));
+    });
+
     for (const s of annotated) {
       const m = metricById.get(s.id);
       if (!m || !m.ok || m.unreachable || !m.isHttps) continue;
+      if (hasSeekableHealthyCandidate && isNoSeekStream(s)) continue;
       // Only award quality bonus if the server has genuine zero-buffer throughput (responsivenessScore >= 500)
       const qualityBonus =
         m.responsivenessScore >= 500
@@ -2561,12 +3523,12 @@ export async function rankStreamsByResponsiveness(
     }
 
     if (!bestStreamId) {
-      return annotated;
+      return sortStreamsByDecreasingQuality(annotated);
     }
 
     const winner = annotated.find((s) => s.id === bestStreamId);
     if (!winner) {
-      return annotated;
+      return sortStreamsByDecreasingQuality(annotated);
     }
 
     const topWinner: StremioStreamItem = {

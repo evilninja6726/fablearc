@@ -1466,4 +1466,32 @@ describe('Strix-Style E2E & Security Audit Suite', () => {
       await ctx.close();
     }
   });
+
+  it('filters mismatched movie/series streams in fetchStreamsFromAddons and honors explicit clicks on No Seek streams without skipping', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const cinemaPlayerTsx = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/CinemaPlayerModal.tsx'),
+      'utf8',
+    );
+    const protocolTs = fs.readFileSync(
+      path.resolve(__dirname, '../src/addons/stremioProtocol.ts'),
+      'utf8',
+    );
+
+    // 1. Verify fetchStreamsFromAddons enforces isStreamMatchingRequestedMedia and places No Seek streams at the end
+    expect(protocolTs).toContain('isStreamMatchingRequestedMedia({');
+    expect(protocolTs).toContain('const noRangeA = isNoSeekStream(a) ? 1 : 0;');
+
+    // 2. Verify CinemaPlayerModal treats both initialStream (Details Page click) and Quality menu click as explicit user selection and never auto-skips clicked No Seek streams
+    expect(cinemaPlayerTsx).toContain(
+      'const userClickedQualityRowRef = useRef<boolean>(Boolean(initialStream));',
+    );
+    expect(cinemaPlayerTsx).toContain(
+      'if (!userClickedQualityRowRef.current && hasSeekableDirectFallbackRef.current)',
+    );
+    expect(cinemaPlayerTsx).not.toContain(
+      '(!userClickedQualityRowRef.current || requestedPos > 15)',
+    );
+  });
 });

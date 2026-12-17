@@ -49,7 +49,9 @@ import {
   getCachedMediaProbe,
   getStreamProviderCategory,
   InstalledAddon,
+  isNoSeekStream,
   isOfflineStream,
+  markStreamNoSeekInCache,
   markStreamOfflineInCache,
   MediaProbeResponse,
   pingStreamBatch,
@@ -438,10 +440,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
 
   const [streams, setStreams] = useState<StremioStreamItem[]>(() => {
     if (!initialStreams) return [];
-    const hydrated = applyCachedServerHealth(initialStreams);
-    return hydrated.some((s) => s.isTopResponsive)
-      ? hydrated
-      : applyCachedServerHealth(sortStreamsByDecreasingQuality(hydrated));
+    return applyCachedServerHealth(sortStreamsByDecreasingQuality(initialStreams));
   });
 
   useEffect(() => {
@@ -449,10 +448,12 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       return;
     }
     setStreams((prev) => {
+      const cleanIncoming = initialStreams.filter((s) => s.kind !== 'youtube');
       const incomingByUrl = new Map(
-        initialStreams.filter((s) => Boolean(s.url)).map((s) => [s.url!, s]),
+        cleanIncoming.filter((s) => Boolean(s.url)).map((s) => [s.url!, s]),
       );
-      const merged =
+      const prevUrls = new Set(prev.map((p) => p.url).filter(Boolean));
+      const mergedExisting =
         prev.length > 0
           ? prev.map((p) => {
               const updated = p.url ? incomingByUrl.get(p.url) : undefined;
@@ -462,16 +463,28 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                     ttfbMs: updated.ttfbMs ?? p.ttfbMs,
                     speedMbps: updated.speedMbps ?? p.speedMbps,
                     responsivenessScore: updated.responsivenessScore ?? p.responsivenessScore,
-                    serverStatusBadge: updated.serverStatusBadge ?? p.serverStatusBadge,
+                    serverStatusBadge:
+                      p.supportsByteRange === false
+                        ? p.serverStatusBadge || 'No Seek · 200'
+                        : updated.serverStatusBadge ?? p.serverStatusBadge,
                     isTopResponsive: updated.isTopResponsive ?? p.isTopResponsive,
                     unreachable: updated.unreachable ?? p.unreachable,
-                    supportsByteRange: updated.supportsByteRange ?? p.supportsByteRange,
+                    supportsByteRange:
+                      p.supportsByteRange === false || updated.supportsByteRange === false
+                        ? false
+                        : updated.supportsByteRange ?? p.supportsByteRange,
                     resolvedDirectUrl: updated.resolvedDirectUrl ?? p.resolvedDirectUrl,
                   }
                 : p;
             })
-          : initialStreams;
-      return applyCachedServerHealth(merged).filter((s) => !isOfflineStream(s));
+          : cleanIncoming;
+      const newIncoming =
+        prev.length > 0
+          ? cleanIncoming.filter((s) => !s.url || !prevUrls.has(s.url))
+          : [];
+      return applyCachedServerHealth([...mergedExisting, ...newIncoming]).filter(
+        (s) => !isOfflineStream(s),
+      );
     });
   }, [activeVideoId, initialStreams, initialTargetId]);
   const [loadingStreams, setLoadingStreams] = useState(false);
@@ -520,27 +533,30 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
   const [audioBlockedByBrowser, setAudioBlockedByBrowser] = useState<boolean>(false);
   const [resolvedDirectUrl, setResolvedDirectUrl] = useState<string | null>(null);
   const [probedStreamUrl, setProbedStreamUrl] = useState<string | null>(null);
+  const effectiveInitialStartSec =
+    initialStream && isNoSeekStream(initialStream)
+      ? 0
+      : Math.max(0, Math.floor(initialPositionSec));
+
   const [streamStartOffsetSec, setStreamStartOffsetSec] = useState<number>(
-    Math.max(0, Math.floor(initialPositionSec)),
+    effectiveInitialStartSec,
   );
-  const streamStartOffsetRef = useRef<number>(
-    Math.max(0, Math.floor(initialPositionSec)),
-  );
+  const streamStartOffsetRef = useRef<number>(effectiveInitialStartSec);
   const selectedAudioTrackIndexRef = useRef<number>(0);
   selectedAudioTrackIndexRef.current = selectedAudioTrackIndex;
   const lastAutoAudioStreamIdRef = useRef<string>('');
-  const intendedPositionSecRef = useRef<number>(
-    Math.max(0, Math.floor(initialPositionSec)),
-  );
+  const intendedPositionSecRef = useRef<number>(effectiveInitialStartSec);
   const pendingDeferredSeekRef = useRef<number | null>(
-    initialPositionSec > 0 ? Math.floor(initialPositionSec) : null,
+    effectiveInitialStartSec > 0 ? effectiveInitialStartSec : null,
   );
   const pendingDeferredSeekSetAtMsRef = useRef<number>(
-    initialPositionSec > 0 ? Date.now() : 0,
+    effectiveInitialStartSec > 0 ? Date.now() : 0,
   );
   const lastDeferredSeekAttemptMsRef = useRef<number>(0);
   const deferredSeekAssignedRef = useRef<boolean>(false);
-  const streamSupportsByteRangeRef = useRef<boolean>(true);
+  const streamSupportsByteRangeRef = useRef<boolean>(
+    !(initialStream && isNoSeekStream(initialStream)),
+  );
   const tryApplyPendingDeferredSeekRef = useRef<(video: HTMLVideoElement | null) => void>(
     () => {},
   );
@@ -595,7 +611,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
   const hasStartedPlaybackRef = useRef<boolean>(false);
   hasStartedPlaybackRef.current = hasStartedPlayback;
   const userManuallySelectedStreamRef = useRef<boolean>(Boolean(initialStream));
-  const userClickedQualityRowRef = useRef<boolean>(false);
+  const userClickedQualityRowRef = useRef<boolean>(Boolean(initialStream));
   const activeStreamRef = useRef<StremioStreamItem | null>(activeStream);
   activeStreamRef.current = activeStream;
   const [hasFreezeFrame, setHasFreezeFrame] = useState(false);
@@ -631,10 +647,14 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       }
     }
   }, []);
-  const [failoverToast, setFailoverToast] = useState<string | null>(null);
+  const [failoverToast, setFailoverToast] = useState<string | null>(() =>
+    initialStream && isNoSeekStream(initialStream) && initialPositionSec > 15
+      ? 'Playing from 00:00 (this stream does not support seeking)'
+      : null,
+  );
   const failedStreamIdsRef = useRef<Set<string>>(new Set());
-  const [currentTimeSec, setCurrentTimeSec] = useState(initialPositionSec);
-  const currentTimeRef = useRef<number>(initialPositionSec);
+  const [currentTimeSec, setCurrentTimeSec] = useState(effectiveInitialStartSec);
+  const currentTimeRef = useRef<number>(effectiveInitialStartSec);
   currentTimeRef.current = currentTimeSec;
   const [nativeDurationSec, setNativeDurationSec] = useState(0);
   const [volume, setVolume] = useState(1);
@@ -742,7 +762,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
               s.kind === 'direct' &&
               !s.isPromo &&
               !s.unreachable &&
-              s.supportsByteRange !== false,
+              !isNoSeekStream(s),
           )
         : [];
       const playableCandidates = orderedAfterCurrent.filter(
@@ -829,7 +849,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       s.kind === 'direct' &&
       !s.isPromo &&
       !s.unreachable &&
-      s.supportsByteRange !== false,
+      !isNoSeekStream(s),
   );
   const hasSeekableDirectFallbackRef = useRef<boolean>(hasSeekableDirectFallback);
   hasSeekableDirectFallbackRef.current = hasSeekableDirectFallback;
@@ -958,25 +978,27 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       if (cancelled) return;
       if (metricsMap.size > 0) {
         setStreams((prev) =>
-          prev
-            .map((s) => {
-              const m = metricsMap.get(s.id);
-              if (!m) return s;
-              const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
-                (m.statusBadge || '').trim(),
-              );
-              return {
-                ...s,
-                ttfbMs: m.ttfbMs,
-                speedMbps: m.speedMbps || s.speedMbps,
-                responsivenessScore: m.responsivenessScore || s.responsivenessScore,
-                serverStatusBadge: m.statusBadge,
-                unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
-                supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
-                resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
-              };
-            })
-            .filter((s) => !isOfflineStream(s)),
+          sortStreamsByDecreasingQuality(
+            prev
+              .map((s) => {
+                const m = metricsMap.get(s.id);
+                if (!m) return s;
+                const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
+                  (m.statusBadge || '').trim(),
+                );
+                return {
+                  ...s,
+                  ttfbMs: m.ttfbMs,
+                  speedMbps: m.speedMbps || s.speedMbps,
+                  responsivenessScore: m.responsivenessScore || s.responsivenessScore,
+                  serverStatusBadge: m.statusBadge,
+                  unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
+                  supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
+                  resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
+                };
+              })
+              .filter((s) => !isOfflineStream(s)),
+          ),
         );
       }
       onServerCheckCompleteRef.current?.();
@@ -1003,29 +1025,45 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       incomingList: StremioStreamItem[],
     ): StremioStreamItem[] => {
       const cleanIncoming = incomingList.filter((s) => s.kind !== 'youtube');
-      if (prevList.length === 0) return cleanIncoming;
+      if (prevList.length === 0) return sortStreamsByDecreasingQuality(cleanIncoming);
       // Match strictly by stream URL so measured metrics NEVER overwrite a different episode's `url` or `title`!
       const measuredByUrl = new Map<string, StremioStreamItem>();
       for (const p of prevList) {
-        if (p.url && (p.serverStatusBadge || p.isTopResponsive || p.ttfbMs !== undefined)) {
+        if (
+          p.url &&
+          (p.serverStatusBadge ||
+            p.isTopResponsive ||
+            p.ttfbMs !== undefined ||
+            p.supportsByteRange === false)
+        ) {
           measuredByUrl.set(p.url, p);
         }
       }
-      if (measuredByUrl.size === 0) return cleanIncoming;
+      if (measuredByUrl.size === 0) return sortStreamsByDecreasingQuality(cleanIncoming);
       const merged = cleanIncoming
         .map((itemStream) => {
           const measured = itemStream.url ? measuredByUrl.get(itemStream.url) : undefined;
           if (!measured) return itemStream;
+          const forceNoSeek =
+            measured.supportsByteRange === false || itemStream.supportsByteRange === false;
           return {
             ...itemStream,
             ttfbMs: measured.ttfbMs ?? itemStream.ttfbMs,
             speedMbps: measured.speedMbps ?? itemStream.speedMbps,
             responsivenessScore:
               measured.responsivenessScore ?? itemStream.responsivenessScore,
-            serverStatusBadge: measured.serverStatusBadge ?? itemStream.serverStatusBadge,
+            serverStatusBadge: forceNoSeek
+              ? measured.serverStatusBadge && /no\s*seek/i.test(measured.serverStatusBadge)
+                ? measured.serverStatusBadge
+                : itemStream.serverStatusBadge && /no\s*seek/i.test(itemStream.serverStatusBadge)
+                  ? itemStream.serverStatusBadge
+                  : 'No Seek · 200'
+              : measured.serverStatusBadge ?? itemStream.serverStatusBadge,
             isTopResponsive: measured.isTopResponsive ?? itemStream.isTopResponsive,
             unreachable: measured.unreachable ?? itemStream.unreachable,
-            supportsByteRange: measured.supportsByteRange ?? itemStream.supportsByteRange,
+            supportsByteRange: forceNoSeek
+              ? false
+              : measured.supportsByteRange ?? itemStream.supportsByteRange,
             resolvedDirectUrl: measured.resolvedDirectUrl ?? itemStream.resolvedDirectUrl,
           };
         })
@@ -1044,7 +1082,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
               s.kind === 'direct' &&
               !s.isPromo &&
               !s.unreachable &&
-              s.supportsByteRange !== false &&
+              !isNoSeekStream(s) &&
               getStreamProviderCategory(s) === preferredCat &&
               Boolean(s.serverStatusBadge),
           ) ??
@@ -1053,7 +1091,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
               s.kind === 'direct' &&
               !s.isPromo &&
               !s.unreachable &&
-              s.supportsByteRange !== false &&
+              !isNoSeekStream(s) &&
               getStreamProviderCategory(s) === preferredCat,
           );
         if (sameProviderPick) return sameProviderPick;
@@ -1064,7 +1102,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
             s.kind === 'direct' &&
             !s.isPromo &&
             !s.unreachable &&
-            s.supportsByteRange !== false &&
+            !isNoSeekStream(s) &&
             Boolean(s.serverStatusBadge),
         ) ??
         list.find(
@@ -1072,7 +1110,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
             s.kind === 'direct' &&
             !s.isPromo &&
             !s.unreachable &&
-            s.supportsByteRange !== false,
+            !isNoSeekStream(s),
         ) ??
         list.find((s) => s.kind === 'direct' && !s.isPromo && !s.unreachable) ??
         list.find((s) => s.kind === 'direct' && !s.isPromo) ??
@@ -1555,7 +1593,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
   useEffect(() => {
     const currentStream = activeStreamRef.current;
     directVideoLoadedUrlRef.current = null;
-    streamSupportsByteRangeRef.current = currentStream?.supportsByteRange !== false;
+    streamSupportsByteRangeRef.current = !(currentStream && isNoSeekStream(currentStream));
     userPausedRef.current = partySessionRef.current
       ? !partySessionRef.current.room.isPlaying
       : false;
@@ -1596,10 +1634,14 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
           : preResolvedCdn;
 
       // 1. Auto-skip dead (404 / 451 / signin.mp4) upstream servers immediately before mounting <video>/<audio>
+      // Never auto-skip an explicitly user-clicked stream just because FFmpeg probe timed out with empty tracks when !probe.unreachable
       if (
         probe?.unreachable ||
         /\/signin\.mp4(\?|$)/i.test(targetCdnUrl) ||
-        (probe && probe.durationSec === 0 && probe.audioTracks.length === 0)
+        (!userClickedQualityRowRef.current &&
+          probe &&
+          probe.durationSec === 0 &&
+          probe.audioTracks.length === 0)
       ) {
         switchToNextStreamRef.current('Server offline or file removed');
         return;
@@ -1615,20 +1657,38 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
         return;
       }
 
-      // 3. Auto-skip non-Range HTTP 200 mirrors (`supportsByteRange === false`, e.g. `video-downloads.googleusercontent.com`)
-      // whenever seekable 206 Partial Content direct alternatives exist (unless the user explicitly clicked this row to play from 00:00)!
-      const rangeSupported = probe?.supportsByteRange !== false;
+      // 3. Non-Range HTTP 200 mirrors (`supportsByteRange === false`, e.g. `video-downloads.googleusercontent.com`):
+      // - Persist `No Seek · 200` in `clientServerHealthCache` and move it to the very end of the server list.
+      // - Auto-skip ONLY when auto-selected and a seekable 206 alternative exists.
+      // - Whenever the user explicitly clicked this stream (Details Page OR Player Quality menu), NEVER skip it — play it from 00:00!
+      const rangeSupported =
+        probe?.supportsByteRange !== false && !isNoSeekStream(currentStream);
       streamSupportsByteRangeRef.current = rangeSupported;
       const requestedPos = pendingDeferredSeekRef.current ?? intendedPositionSecRef.current;
-      if (
-        !rangeSupported &&
-        hasSeekableDirectFallbackRef.current &&
-        (!userClickedQualityRowRef.current || requestedPos > 15)
-      ) {
-        switchToNextStreamRef.current('Switched to seekable server', {
-          keepCurrentInList: true,
-        });
-        return;
+      if (!rangeSupported) {
+        markStreamNoSeekInCache(streamUrl, targetCdnUrl);
+        setStreams((prev) =>
+          sortStreamsByDecreasingQuality(
+            prev.map((s) =>
+              s.id === activeStreamId
+                ? {
+                    ...s,
+                    supportsByteRange: false,
+                    serverStatusBadge:
+                      s.serverStatusBadge && /no\s*seek/i.test(s.serverStatusBadge)
+                        ? s.serverStatusBadge
+                        : 'No Seek · 200',
+                  }
+                : s,
+            ),
+          ),
+        );
+        if (!userClickedQualityRowRef.current && hasSeekableDirectFallbackRef.current) {
+          switchToNextStreamRef.current('Switched to seekable server', {
+            keepCurrentInList: true,
+          });
+          return;
+        }
       }
 
       warmBrowserCdnConnection(targetCdnUrl);
@@ -1663,9 +1723,20 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       }
       if (!rangeSupported) {
         pendingDeferredSeekRef.current = null;
+        pendingDeferredSeekSetAtMsRef.current = 0;
+        deferredSeekAssignedRef.current = false;
+        isSourceTransitioningRef.current = false;
         intendedPositionSecRef.current = 0;
         streamStartOffsetRef.current = 0;
+        currentTimeRef.current = 0;
         setStreamStartOffsetSec(0);
+        setCurrentTimeSec(0);
+        if (requestedPos > 15) {
+          setFailoverToast('Playing from 00:00 (this stream does not support seeking)');
+        }
+        if (videoRef.current && videoRef.current.paused && !userPausedRef.current) {
+          videoRef.current.play().catch(() => {});
+        }
       } else if (shouldUseFfmpeg) {
         const video = videoRef.current;
         const liveSec = Math.max(
@@ -1699,9 +1770,10 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     }
 
     // Optimistic Direct-Play Fast-Path (Nuvio Android style):
-    // If the stream URL is already an HTTPS direct CDN link (and not an unresolved /resolve/ or /dl.php wrapper),
+    // If the stream URL is already an HTTPS direct CDN link (and not an unresolved /resolve/ or /dl.php wrapper or a No-Seek HTTP-200 stream),
     // start loading <video> immediately in 0ms while /api/media-probe inspects audio tracks in parallel!
     const isDirectHttpsReady =
+      !isNoSeekStream(currentStream) &&
       preResolvedCdn.toLowerCase().startsWith('https://') &&
       !/\/resolve\/|\/dl\.php\?/i.test(preResolvedCdn);
 
@@ -2570,22 +2642,42 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
         });
       }
 
-      // If the user seeks forward on an HTTP 200 non-Range mirror (`supportsByteRange === false`):
-      // - Switch immediately in 0ms to a seekable 206 server at `clamped` if one exists!
-      // - Otherwise (single non-Range stream only), keep playing from current buffered position with a clear toast instead of hanging!
-      if (clamped > 15 && !streamSupportsByteRangeRef.current) {
-        if (hasSeekableDirectFallbackRef.current) {
-          switchToNextStream('Switched to seekable server', { keepCurrentInList: true });
+      // If the user seeks on an HTTP 200 non-Range mirror (`supportsByteRange === false`):
+      // - Allow seeks ONLY if `clamped` is already inside the browser's locally buffered range (`video.buffered`).
+      // - Otherwise: if explicitly clicked by the user, keep playing smoothly and show a clear toast; if auto-selected, switch to a seekable 206 server!
+      if (!streamSupportsByteRangeRef.current && clamped > 0) {
+        let isAlreadyBuffered = false;
+        if (video.buffered && video.buffered.length > 0) {
+          for (let i = 0; i < video.buffered.length; i++) {
+            if (
+              clamped >= video.buffered.start(i) &&
+              clamped + 0.5 <= video.buffered.end(i)
+            ) {
+              isAlreadyBuffered = true;
+              break;
+            }
+          }
+        }
+        if (!isAlreadyBuffered) {
+          if (!userClickedQualityRowRef.current && hasSeekableDirectFallbackRef.current) {
+            switchToNextStream('Switched to seekable server', { keepCurrentInList: true });
+            return;
+          }
+          const safeLive = Math.max(0, Math.floor(video.currentTime));
+          pendingDeferredSeekRef.current = null;
+          pendingDeferredSeekSetAtMsRef.current = 0;
+          deferredSeekAssignedRef.current = false;
+          isSourceTransitioningRef.current = false;
+          intendedPositionSecRef.current = safeLive;
+          currentTimeRef.current = safeLive;
+          streamStartOffsetRef.current = 0;
+          setCurrentTimeSec(safeLive);
+          setFailoverToast('This server does not support forward seeking.');
+          if (video.paused && !userPausedRef.current) {
+            video.play().catch(() => {});
+          }
           return;
         }
-        const safeLive = Math.max(0, Math.floor(video.currentTime));
-        pendingDeferredSeekRef.current = null;
-        intendedPositionSecRef.current = safeLive;
-        currentTimeRef.current = safeLive;
-        streamStartOffsetRef.current = 0;
-        setCurrentTimeSec(safeLive);
-        setFailoverToast('This server does not support forward seeking.');
-        return;
       }
 
       if (isSplitAudioMode) {
@@ -5515,12 +5607,19 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                             }
                             userManuallySelectedStreamRef.current = true;
                             userClickedQualityRowRef.current = true;
-                            const resumeAtSec = Math.max(
+                            const clickedIsNoSeek = isNoSeekStream(stream);
+                            const prevPosSec = Math.max(
                               0,
                               Math.floor(
                                 Math.max(intendedPositionSecRef.current, currentTimeRef.current),
                               ),
                             );
+                            const resumeAtSec = clickedIsNoSeek ? 0 : prevPosSec;
+                            if (clickedIsNoSeek && prevPosSec > 15) {
+                              setFailoverToast(
+                                'Playing from 00:00 (this stream does not support seeking)',
+                              );
+                            }
                             clearPendingTransitionTimers();
                             intendedPositionSecRef.current = resumeAtSec;
                             pendingDeferredSeekRef.current = resumeAtSec > 0 ? resumeAtSec : null;
