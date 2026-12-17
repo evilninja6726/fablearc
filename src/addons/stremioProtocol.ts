@@ -124,6 +124,7 @@ export interface StremioStreamItem {
   unreachable?: boolean;
   supportsByteRange?: boolean;
   resolvedDirectUrl?: string;
+  hasVerifiedReleaseYear?: boolean;
 }
 
 export interface StremioSubtitleTrack {
@@ -231,18 +232,27 @@ export function extractStreamQualityInfo(
   } else if (/\b(1080p|fhd|full\s*hd)\b/i.test(resText)) {
     qualityScore = 1080;
     qualityBadge = '1080p FHD';
-  } else if (/\b(720p|hd)\b/i.test(resText)) {
+  } else if (/\b720p\b/i.test(resText)) {
     qualityScore = 720;
     qualityBadge = '720p HD';
+  } else if (
+    /\bremux\b/i.test(resText) &&
+    !/\bauto[\s•·._|-]*hls\b/i.test(resText)
+  ) {
+    qualityScore = 900;
+    qualityBadge = 'HD Remux';
   } else if (/\b(576p|480p|sd|dvdrip)\b/i.test(resText)) {
     qualityScore = 480;
     qualityBadge = '480p SD';
   } else if (/\b(360p|240p|cam|ts)\b/i.test(resText)) {
     qualityScore = 360;
     qualityBadge = '360p';
-  } else if (/\b(bluray|remux|web-dl|webrip)\b/i.test(resText)) {
-    qualityScore = 900;
-    qualityBadge = 'HD Remux';
+  } else if (/\b(hd|bluray|blu-ray|web[\s._-]*dl|webrip)\b/i.test(resText)) {
+    qualityScore = 720;
+    qualityBadge = '720p HD';
+  } else if (/\b(auto|hls)\b/i.test(resText)) {
+    qualityScore = 720;
+    qualityBadge = 'Auto HD';
   }
 
   let isMultiAudio = false;
@@ -1165,6 +1175,310 @@ export function isStreamMatchingRequestedMedia(params: {
 }
 
 /**
+ * Checks whether a stream explicitly carries a verified release year (within ±1 of target movie year),
+ * explicit IMDb ID (`tt...`), or explicit `SxxExx` series episode marker — distinguishing verified file
+ * releases (e.g. `Female.Vampire.1973.1080p.BluRay`) from blind-echo yearless web-embed scrapers.
+ */
+export function hasExplicitMediaYearOrIdVerification(params: {
+  mediaType: string;
+  videoId: string;
+  mediaItem?: Pick<StremioMediaItem, 'id' | 'imdbId' | 'name' | 'year' | 'releaseInfo'>;
+  combinedText: string;
+}): boolean {
+  const text = params.combinedText || '';
+  if (!text.trim()) return false;
+
+  const targetImdbMatch = (params.mediaItem?.imdbId || params.videoId).match(/^(tt\d{5,10})/i);
+  if (targetImdbMatch) {
+    const imdbIdLower = targetImdbMatch[1]!.toLowerCase();
+    if (text.toLowerCase().includes(imdbIdLower)) {
+      return true;
+    }
+  }
+
+  if (params.mediaType === 'series') {
+    const ep = parseExplicitSeasonEpisodes(text);
+    return ep.hasSeriesMarker && (ep.seasons.length > 0 || ep.episodeRanges.length > 0);
+  }
+
+  const rawYearText = `${params.mediaItem?.year || ''} ${params.mediaItem?.releaseInfo || ''}`;
+  const yearMatches = rawYearText.match(/\b(19[2-9]\d|20[0-3]\d)\b/g);
+  const targetYear = yearMatches && yearMatches.length > 0 ? Number(yearMatches[0]) : null;
+  if (!targetYear) return false;
+
+  const targetNameTrimmed = (params.mediaItem?.name || '').trim();
+  const isNumericYearTitle = /^(19\d{2}|20\d{2})$/.test(targetNameTrimmed);
+
+  const foundYears = text.match(/\b(19[2-9]\d|20[0-3]\d)\b/g);
+  if (!foundYears) return false;
+
+  let matchedOccurrences = 0;
+  for (const yrStr of foundYears) {
+    const yr = Number(yrStr);
+    if (Math.abs(yr - targetYear) <= 1) {
+      matchedOccurrences += 1;
+    }
+  }
+  if (isNumericYearTitle && Number(targetNameTrimmed) === targetYear) {
+    return matchedOccurrences >= 2;
+  }
+  return matchedOccurrences >= 1;
+}
+
+/**
+ * Parses Cinemeta / Stremio `media.runtime` strings (e.g. `"105 min"`, `"1h 45m"`, `"2 hr 10 min"`, `"01:45:00"`)
+ * into expected total runtime in seconds. Returns `null` if unknown or outside `[15m, 10h]`.
+ */
+export function parseExpectedRuntimeSec(runtime?: string | null): number | null {
+  if (!runtime || typeof runtime !== 'string') return null;
+  const text = runtime.trim().toLowerCase();
+  if (!text) return null;
+
+  let totalSec = 0;
+  const hmsMatch = text.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (hmsMatch) {
+    const h = Number(hmsMatch[1]);
+    const m = Number(hmsMatch[2]);
+    const s = hmsMatch[3] ? Number(hmsMatch[3]) : 0;
+    totalSec = h * 3600 + m * 60 + s;
+  } else {
+    const hrMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/);
+    const minMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)\b/);
+    if (hrMatch || minMatch) {
+      const hrs = hrMatch ? parseFloat(hrMatch[1]!) : 0;
+      const mins = minMatch ? parseFloat(minMatch[1]!) : 0;
+      totalSec = Math.round(hrs * 3600 + mins * 60);
+    } else if (/^\d{2,3}$/.test(text)) {
+      totalSec = Number(text) * 60;
+    }
+  }
+
+  if (!Number.isFinite(totalSec) || totalSec < 900 || totalSec > 36000) {
+    return null;
+  }
+  return totalSec;
+}
+
+/**
+ * Validates whether a stream's actual video duration matches the movie's expected metadata runtime (`0.00 MB` Render bandwidth).
+ * - Unverified / yearless blind-echo streams: strict `max(7m, ±8%)` tolerance (covers 4.17% PAL 25fps speedup + studio logos,
+ *   catching wrong-movie collisions like 90.1m *Female Fight Club* returned for 105m *Female Vampire*).
+ * - Year/ID-verified file releases (`Title.1973.1080p`): wide `max(20m, ±24%)` tolerance so Director's / Extended Cuts are preserved,
+ *   while 2-minute trailers/samples masquerading as full movies are still rejected.
+ */
+export function isStreamDurationMatchingExpectedRuntime(params: {
+  mediaType: string;
+  expectedRuntimeSec: number | null;
+  actualDurationSec: number;
+  hasVerifiedReleaseYear?: boolean;
+}): boolean {
+  if (params.mediaType !== 'movie') return true;
+  const expected = params.expectedRuntimeSec;
+  const actual = params.actualDurationSec;
+  if (!expected || expected < 2400) return true;
+  if (!Number.isFinite(actual) || actual <= 15) return true;
+
+  const maxAllowedDiffSec = params.hasVerifiedReleaseYear
+    ? Math.max(1200, expected * 0.24)
+    : Math.max(420, expected * 0.08);
+
+  return Math.abs(actual - expected) <= maxAllowedDiffSec;
+}
+
+/**
+ * Sums `#EXTINF:<duration>` tags in a VOD HLS `.m3u8` media playlist to compute exact total runtime in seconds (`0.00 MB` on Render).
+ * Returns `null` for Master playlists (`#EXT-X-STREAM-INF`) or live streams without VOD segments.
+ */
+export function parseHlsMediaPlaylistDurationSec(playlistText: string): number | null {
+  if (!playlistText || !playlistText.includes('#EXTM3U')) return null;
+  if (playlistText.includes('#EXT-X-STREAM-INF') && !playlistText.includes('#EXTINF:')) {
+    return null;
+  }
+
+  const extinfRegex = /#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/gi;
+  let totalSec = 0;
+  let segmentCount = 0;
+  let match: RegExpExecArray | null;
+  while ((match = extinfRegex.exec(playlistText)) !== null) {
+    const val = parseFloat(match[1]!);
+    if (Number.isFinite(val) && val > 0) {
+      totalSec += val;
+      segmentCount += 1;
+    }
+  }
+
+  if (segmentCount === 0 || totalSec <= 0) return null;
+  const isVod =
+    playlistText.includes('#EXT-X-ENDLIST') ||
+    /#EXT-X-PLAYLIST-TYPE:\s*VOD/i.test(playlistText) ||
+    totalSec >= 300;
+  return isVod ? totalSec : null;
+}
+
+const clientHlsDurationCache = new Map<string, number | null>();
+
+/**
+ * Browser-Direct HLS Playlist Runtime Probe (`0.00 MB` Render bandwidth):
+ * Fetches `.m3u8` directly from the CDN in the user's browser (following 1 Master -> Variant playlist hop if needed)
+ * and sums `#EXTINF` durations before downloading any video segments.
+ */
+export async function probeHlsPlaylistDurationInBrowser(
+  m3u8Url: string,
+  timeoutMs = 3800,
+): Promise<number | null> {
+  if (!m3u8Url || typeof window === 'undefined' || typeof fetch !== 'function') {
+    return null;
+  }
+  if (clientHlsDurationCache.has(m3u8Url)) {
+    return clientHlsDurationCache.get(m3u8Url) ?? null;
+  }
+
+  const check = validateAddonOrStreamUrl(m3u8Url, {
+    requireHttps: false,
+    allowExplicitLanMediaServer: false,
+  });
+  if (!check.allowed || !check.normalizedUrl) {
+    return null;
+  }
+
+  const fetchPlaylistText = async (targetUrl: string): Promise<string | null> => {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const resp = await fetch(targetUrl, {
+        method: 'GET',
+        signal: ctrl.signal,
+      });
+      if (!resp.ok) return null;
+      const txt = await resp.text();
+      return txt.length <= 1_500_000 ? txt : null;
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  const firstText = await fetchPlaylistText(check.normalizedUrl);
+  if (!firstText) {
+    return null;
+  }
+
+  const directDur = parseHlsMediaPlaylistDurationSec(firstText);
+  if (directDur !== null && directDur > 15) {
+    clientHlsDurationCache.set(m3u8Url, directDur);
+    return directDur;
+  }
+
+  // Master playlist (`#EXT-X-STREAM-INF`): follow first variant `.m3u8` URL directly from CDN
+  if (firstText.includes('#EXT-X-STREAM-INF')) {
+    const lines = firstText.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!.trim();
+      if (!line || line.startsWith('#')) continue;
+      let variantUrl: string | null = null;
+      try {
+        variantUrl = new URL(line, check.normalizedUrl).toString();
+      } catch {
+        variantUrl = null;
+      }
+      if (variantUrl) {
+        const variantCheck = validateAddonOrStreamUrl(variantUrl, {
+          requireHttps: false,
+          allowExplicitLanMediaServer: false,
+        });
+        if (variantCheck.allowed && variantCheck.normalizedUrl) {
+          const variantText = await fetchPlaylistText(variantCheck.normalizedUrl);
+          if (variantText) {
+            const variantDur = parseHlsMediaPlaylistDurationSec(variantText);
+            if (variantDur !== null && variantDur > 15) {
+              clientHlsDurationCache.set(m3u8Url, variantDur);
+              return variantDur;
+            }
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Pre-filters HLS (`.m3u8`) streams directly in the browser (`0.00 MB` on Render) by checking their `#EXTINF` total runtime
+ * against `mediaItem.runtime`, pruning blind-echo scrapers that point to a different movie before playback starts.
+ */
+export async function filterMismatchedRuntimeHlsStreamsInBrowser(
+  streams: StremioStreamItem[],
+  mediaItem?: Pick<StremioMediaItem, 'type' | 'runtime'>,
+): Promise<{
+  validStreams: StremioStreamItem[];
+  rejectedStreamIds: Set<string>;
+  rejectedUrls: Set<string>;
+}> {
+  const rejectedStreamIds = new Set<string>();
+  const rejectedUrls = new Set<string>();
+  const expectedRuntimeSec =
+    mediaItem?.type === 'movie' ? parseExpectedRuntimeSec(mediaItem.runtime) : null;
+
+  if (!expectedRuntimeSec || streams.length === 0) {
+    return { validStreams: streams, rejectedStreamIds, rejectedUrls };
+  }
+
+  const hlsCandidates = streams
+    .filter(
+      (s) =>
+        s.kind === 'direct' &&
+        Boolean(s.url) &&
+        (s.isHls || /\.m3u8(\?|$)|\/hls\/|\/playlist\//i.test(s.url || '')),
+    )
+    .slice(0, 10);
+
+  if (hlsCandidates.length === 0) {
+    return { validStreams: streams, rejectedStreamIds, rejectedUrls };
+  }
+
+  await Promise.allSettled(
+    hlsCandidates.map(async (s) => {
+      const targetUrl = s.resolvedDirectUrl || s.url!;
+      const dur = await probeHlsPlaylistDurationInBrowser(targetUrl);
+      if (
+        dur !== null &&
+        !isStreamDurationMatchingExpectedRuntime({
+          mediaType: 'movie',
+          expectedRuntimeSec,
+          actualDurationSec: dur,
+          hasVerifiedReleaseYear: s.hasVerifiedReleaseYear,
+        })
+      ) {
+        rejectedStreamIds.add(s.id);
+        if (s.url) {
+          rejectedUrls.add(s.url);
+          markStreamOfflineInCache(s.url);
+        }
+        if (s.resolvedDirectUrl) {
+          rejectedUrls.add(s.resolvedDirectUrl);
+          markStreamOfflineInCache(s.resolvedDirectUrl);
+        }
+      }
+    }),
+  );
+
+  if (rejectedStreamIds.size === 0 && rejectedUrls.size === 0) {
+    return { validStreams: streams, rejectedStreamIds, rejectedUrls };
+  }
+
+  const validStreams = streams.filter(
+    (s) =>
+      !rejectedStreamIds.has(s.id) &&
+      !(s.url && rejectedUrls.has(s.url)) &&
+      !(s.resolvedDirectUrl && rejectedUrls.has(s.resolvedDirectUrl)),
+  );
+  return { validStreams, rejectedStreamIds, rejectedUrls };
+}
+
+/**
  * Sorts Stremio streams first by seekability & quality, putting `No Seek` (`supportsByteRange === false`) streams at the very end:
  * 1. Non-promotional playable streams first (direct -> magnet -> youtube -> external)
  * 2. Reachable streams before unreachable streams
@@ -1247,6 +1561,20 @@ export function sortStreamsByDecreasingQuality(
       score += 15;
     }
 
+    // 5. Reward streams that carry an explicit verified release year / IMDb ID / SxxExx over blind-echo yearless web-embed scrapers
+    if (s.hasVerifiedReleaseYear === true) {
+      score += 55;
+    } else if (s.hasVerifiedReleaseYear === false) {
+      score -= 35;
+      if (
+        /\b(cinestream|castle|framex|vidlink|vidrock|cinezo|moviebox|cinejoy|movernerds)\b/i.test(
+          metaLower,
+        )
+      ) {
+        score -= 30;
+      }
+    }
+
     return score;
   };
 
@@ -1274,6 +1602,13 @@ export function sortStreamsByDecreasingQuality(
     const scoreA = a.qualityScore ?? 0;
     const scoreB = b.qualityScore ?? 0;
     if (scoreB !== scoreA) return scoreB - scoreA;
+
+    // 1b. Within the same resolution tier, prefer year/ID-verified releases over yearless blind-echo scrapers
+    const verA =
+      a.hasVerifiedReleaseYear === true ? 2 : a.hasVerifiedReleaseYear === false ? 0 : 1;
+    const verB =
+      b.hasVerifiedReleaseYear === true ? 2 : b.hasVerifiedReleaseYear === false ? 0 : 1;
+    if (verB !== verA) return verB - verA;
 
     // 2. Group by Provider within each Quality Tier (Option B: PenguPlay -> HdHub -> CNCVerse -> PlavioHD -> Abyssus -> DesiFlix -> 1ClickStream -> 111477 -> WebStreamr -> Other)
     const provRankA = getStreamProviderGroupRank(a);
@@ -2708,6 +3043,12 @@ export async function fetchStreamsFromAddons(
               const knownNoSeek = urlCheck.normalizedUrl
                 .toLowerCase()
                 .includes('video-downloads.googleusercontent.com');
+              const hasVerifiedReleaseYear = hasExplicitMediaYearOrIdVerification({
+                mediaType,
+                videoId,
+                mediaItem,
+                combinedText: `${hintFilename}\n${title}\n${rawDesc}\n${urlCheck.normalizedUrl}`,
+              });
               results.push({
                 id: `${addon.manifest.id}-${videoId}-direct-${idx}`,
                 addonId: addon.manifest.id,
@@ -2719,6 +3060,7 @@ export async function fetchStreamsFromAddons(
                 isHls: /\.m3u8(\?|$)|\/hls\/|\/playlist\//i.test(
                   urlCheck.normalizedUrl,
                 ),
+                hasVerifiedReleaseYear,
                 ...(knownNoSeek
                   ? {
                       supportsByteRange: false,
@@ -3507,6 +3849,12 @@ export async function rankStreamsByResponsiveness(
       const gbSize = (s.sizeBytes ?? 0) / (1024 * 1024 * 1024);
       const bloatPenalty = gbSize > 30 ? -160 : 0;
       const dvPenalty = /\b(dv|dolby\s*vision|dovi)\b/i.test(combinedMeta) ? -220 : 0;
+      const verifiedIdentityBonus =
+        s.hasVerifiedReleaseYear === true
+          ? 165
+          : s.hasVerifiedReleaseYear === false
+            ? -95
+            : 0;
       const composite =
         m.responsivenessScore +
         qualityBonus +
@@ -3514,6 +3862,7 @@ export async function rankStreamsByResponsiveness(
         nativeContainerBonus +
         h264Bonus +
         directCdnBonus +
+        verifiedIdentityBonus +
         bloatPenalty +
         dvPenalty;
       if (composite > bestCompositeScore) {

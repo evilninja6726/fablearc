@@ -45,15 +45,18 @@ import {
   canBrowserPlayAudioCodecNatively,
   fetchStreamsFromAddons,
   fetchSubtitlesFromAddons,
+  filterMismatchedRuntimeHlsStreamsInBrowser,
   getAudioTrackLanguagePriority,
   getCachedMediaProbe,
   getStreamProviderCategory,
   InstalledAddon,
   isNoSeekStream,
   isOfflineStream,
+  isStreamDurationMatchingExpectedRuntime,
   markStreamNoSeekInCache,
   markStreamOfflineInCache,
   MediaProbeResponse,
+  parseExpectedRuntimeSec,
   pingStreamBatch,
   ProbedAudioTrack,
   probeMediaStream,
@@ -597,6 +600,13 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
   }, []);
   const [seekNonce, setSeekNonce] = useState<number>(0);
   const [probedDurationSec, setProbedDurationSec] = useState<number>(0);
+  const expectedMovieRuntimeSec = useMemo(
+    () => (media.type === 'movie' ? parseExpectedRuntimeSec(media.runtime) : null),
+    [media.runtime, media.type],
+  );
+  const expectedMovieRuntimeSecRef = useRef<number | null>(expectedMovieRuntimeSec);
+  expectedMovieRuntimeSecRef.current = expectedMovieRuntimeSec;
+  const probedHlsRuntimeUrlsRef = useRef<Set<string>>(new Set());
 
   // Live subtitle tracks fetched from OpenSubtitles v3 Pro & OpenSubtitles v3
   const [subtitleTracks, setSubtitleTracks] = useState<StremioSubtitleTrack[]>([]);
@@ -1083,6 +1093,16 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
               !s.isPromo &&
               !s.unreachable &&
               !isNoSeekStream(s) &&
+              s.hasVerifiedReleaseYear === true &&
+              getStreamProviderCategory(s) === preferredCat &&
+              Boolean(s.serverStatusBadge),
+          ) ??
+          list.find(
+            (s) =>
+              s.kind === 'direct' &&
+              !s.isPromo &&
+              !s.unreachable &&
+              !isNoSeekStream(s) &&
               getStreamProviderCategory(s) === preferredCat &&
               Boolean(s.serverStatusBadge),
           ) ??
@@ -1103,7 +1123,24 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
             !s.isPromo &&
             !s.unreachable &&
             !isNoSeekStream(s) &&
+            s.hasVerifiedReleaseYear === true &&
             Boolean(s.serverStatusBadge),
+        ) ??
+        list.find(
+          (s) =>
+            s.kind === 'direct' &&
+            !s.isPromo &&
+            !s.unreachable &&
+            !isNoSeekStream(s) &&
+            Boolean(s.serverStatusBadge),
+        ) ??
+        list.find(
+          (s) =>
+            s.kind === 'direct' &&
+            !s.isPromo &&
+            !s.unreachable &&
+            !isNoSeekStream(s) &&
+            s.hasVerifiedReleaseYear === true,
         ) ??
         list.find(
           (s) =>
@@ -1582,6 +1619,95 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     resolvedDirectUrl,
   ]);
 
+  const rejectActiveMismatchedRuntimeStream = useCallback(
+    (actualDurationSec: number) => {
+      const curr = activeStreamRef.current;
+      const expectedSec = expectedMovieRuntimeSecRef.current;
+      if (!curr || media.type !== 'movie' || !expectedSec) return false;
+      const matches = isStreamDurationMatchingExpectedRuntime({
+        mediaType: media.type,
+        expectedRuntimeSec: expectedSec,
+        actualDurationSec,
+        hasVerifiedReleaseYear: curr.hasVerifiedReleaseYear,
+      });
+      if (matches) return false;
+
+      markStreamOfflineInCache(curr.url);
+      if (curr.resolvedDirectUrl) {
+        markStreamOfflineInCache(curr.resolvedDirectUrl);
+      }
+      if (streams.length <= 1) {
+        if (videoRef.current) {
+          videoRef.current.pause();
+          videoRef.current.removeAttribute('src');
+          videoRef.current.load();
+        }
+        setStreams([]);
+        setActiveStream(null);
+        setIsBuffering(false);
+        setFailoverToast('Removed mismatched movie stream (duration mismatch).');
+        return true;
+      }
+      switchToNextStreamRef.current('Skipped mismatched movie stream');
+      return true;
+    },
+    [media.type, streams.length],
+  );
+  const rejectActiveMismatchedRuntimeStreamRef = useRef(rejectActiveMismatchedRuntimeStream);
+  rejectActiveMismatchedRuntimeStreamRef.current = rejectActiveMismatchedRuntimeStream;
+
+  // Browser-direct HLS `.m3u8` runtime pre-filter (`0.00 MB` Render bandwidth):
+  // Sums `#EXTINF` segment durations directly from CDN playlists and prunes blind-echo wrong-movie streams!
+  useEffect(() => {
+    if (media.type !== 'movie' || !expectedMovieRuntimeSec || streams.length === 0) {
+      return;
+    }
+    const unprobedHls = streams.filter((s) => {
+      const u = s.resolvedDirectUrl || s.url || '';
+      if (!u || probedHlsRuntimeUrlsRef.current.has(u)) return false;
+      return (
+        s.kind === 'direct' &&
+        (s.isHls || /\.m3u8(\?|$)|\/hls\/|\/playlist\//i.test(u))
+      );
+    });
+    if (unprobedHls.length === 0) return;
+    for (const s of unprobedHls) {
+      const u = s.resolvedDirectUrl || s.url;
+      if (u) probedHlsRuntimeUrlsRef.current.add(u);
+    }
+
+    let cancelled = false;
+    filterMismatchedRuntimeHlsStreamsInBrowser(unprobedHls, media)
+      .then(({ rejectedStreamIds, rejectedUrls }) => {
+        if (cancelled || (rejectedStreamIds.size === 0 && rejectedUrls.size === 0)) {
+          return;
+        }
+        const curr = activeStreamRef.current;
+        const activeWasRejected = Boolean(
+          curr &&
+            (rejectedStreamIds.has(curr.id) ||
+              (curr.url && rejectedUrls.has(curr.url)) ||
+              (curr.resolvedDirectUrl && rejectedUrls.has(curr.resolvedDirectUrl))),
+        );
+        setStreams((prev) =>
+          prev.filter(
+            (s) =>
+              !rejectedStreamIds.has(s.id) &&
+              !(s.url && rejectedUrls.has(s.url)) &&
+              !(s.resolvedDirectUrl && rejectedUrls.has(s.resolvedDirectUrl)),
+          ),
+        );
+        if (activeWasRejected) {
+          switchToNextStreamRef.current('Skipped mismatched movie stream');
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [expectedMovieRuntimeSec, media, streams]);
+
   // Probe embedded multi-language audio tracks and container duration whenever the selected stream URL/ID actually changes.
   // Depend on primitive stream identifiers (id, url, kind) rather than `streams` or `switchToNextStream` so background
   // server health/ping updates NEVER reset directVideoLoadedUrlRef or restart <video>/<audio> buffering!
@@ -1654,6 +1780,16 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
         targetCdnUrl.startsWith('http://');
       if (isInsecureHttpCdn) {
         switchToNextStreamRef.current('Skipped insecure HTTP server');
+        return;
+      }
+
+      // 2b. Runtime Fingerprint Guard (`0.00 MB` Render bandwidth):
+      // Reject blind-echo scrapers whose probed video duration does not match `media.runtime` (e.g. 90m *Female Fight Club* vs 105m *Female Vampire*)
+      if (
+        probe &&
+        probe.durationSec > 15 &&
+        rejectActiveMismatchedRuntimeStreamRef.current(probe.durationSec)
+      ) {
         return;
       }
 
@@ -2030,6 +2166,23 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
 
       hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
         syncHlsAudioTracks(false);
+      });
+
+      hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
+        if (effectCancelled || data?.details?.live) return;
+        const hlsTotalDur = data?.details?.totalduration;
+        if (
+          typeof hlsTotalDur === 'number' &&
+          Number.isFinite(hlsTotalDur) &&
+          hlsTotalDur > 15
+        ) {
+          if (rejectActiveMismatchedRuntimeStreamRef.current(hlsTotalDur)) {
+            hls.destroy();
+            if (hlsRef.current === hls) {
+              hlsRef.current = null;
+            }
+          }
+        }
       });
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -5118,6 +5271,9 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                 }
                 const dur = e.currentTarget.duration;
                 if (Number.isFinite(dur) && dur > 0) {
+                  if (dur > 15 && rejectActiveMismatchedRuntimeStream(dur)) {
+                    return;
+                  }
                   setNativeDurationSec(dur);
                 }
                 // Apply any deferred seek only once `video.seekable` covers it; otherwise keep latched!
