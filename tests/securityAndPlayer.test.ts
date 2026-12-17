@@ -1876,4 +1876,107 @@ describe('Strict Stream Media Matching & No-Seek End-of-List Ordering', () => {
     ]);
     expect(rankedTier.map((s) => s.id)).toEqual(['verified-1080p', 'yearless-1080p']);
   });
+
+  it('clears cached offline/health flags and re-fetches addon streams from scratch on resetStreamAndServerHealthCaches / forceFresh', async () => {
+    const {
+      applyCachedServerHealth,
+      fetchStreamsFromAddons,
+      markStreamOfflineInCache,
+      resetStreamAndServerHealthCaches,
+    } = await import('../src/addons/stremioProtocol');
+
+    const testUrl = 'https://cdn-recheck.example.com/Hostel.2005.1080p.BluRay.mp4';
+    markStreamOfflineInCache(testUrl);
+
+    const sampleStream = {
+      id: 'hostel-1',
+      addonId: 'test.recheck',
+      addonName: 'RecheckAddon',
+      name: 'Recheck 1080p',
+      title: 'Hostel.2005.1080p.BluRay.mp4',
+      kind: 'direct' as const,
+      url: testUrl,
+      qualityScore: 1080,
+      qualityBadge: '1080p FHD',
+    };
+
+    // Before reset: marked offline and filtered out
+    expect(applyCachedServerHealth([sampleStream])).toHaveLength(0);
+
+    // After reset: offline cache cleared, stream restored
+    resetStreamAndServerHealthCaches('tt0450278');
+    expect(applyCachedServerHealth([sampleStream])).toHaveLength(1);
+
+    // Also verify fetchStreamsFromAddons(..., { forceFresh: true }) bypasses streamListCache & CLIENT_JSON_CACHE
+    let upstreamHits = 0;
+    const prevFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () => {
+        upstreamHits += 1;
+        return new Response(
+          JSON.stringify({
+            streams: [
+              {
+                name: 'Recheck 1080p',
+                title: `Hostel.2005.1080p.BluRay.x264.mp4 · Wave${upstreamHits}`,
+                url: `https://cdn-recheck.example.com/files/Hostel.2005.1080p.mp4?wave=${upstreamHits}`,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const fakeAddon = {
+        manifestUrl: 'https://addon-recheck.example.com/manifest.json',
+        enabled: true,
+        lastCheckedIso: new Date().toISOString(),
+        manifest: {
+          id: 'org.fablearc.recheck',
+          version: '1.0.0',
+          name: 'Recheck Addon',
+          description: 'Test',
+          resources: ['stream'],
+          types: ['movie'],
+          catalogs: [],
+        },
+      };
+      const hostelItem = {
+        id: 'tt0450278',
+        imdbId: 'tt0450278',
+        type: 'movie',
+        name: 'Hostel',
+        year: '2005',
+        genres: ['Horror'],
+        cast: [],
+        director: [],
+        writer: [],
+        trailers: [],
+        videos: [],
+      };
+
+      const first = await fetchStreamsFromAddons([fakeAddon], 'movie', 'tt0450278', hostelItem);
+      expect(upstreamHits).toBe(1);
+      expect(first[0]?.title).toContain('Wave1');
+
+      // Cached call does not hit upstream again
+      const secondCached = await fetchStreamsFromAddons([fakeAddon], 'movie', 'tt0450278', hostelItem);
+      expect(upstreamHits).toBe(1);
+      expect(secondCached[0]?.title).toContain('Wave1');
+
+      // forceFresh call bypasses all caches and fetches Wave2
+      const thirdFresh = await fetchStreamsFromAddons(
+        [fakeAddon],
+        'movie',
+        'tt0450278',
+        hostelItem,
+        undefined,
+        { forceFresh: true },
+      );
+      expect(upstreamHits).toBe(2);
+      expect(thirdFresh[0]?.title).toContain('Wave2');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
 });

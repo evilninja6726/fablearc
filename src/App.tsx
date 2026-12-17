@@ -53,6 +53,7 @@ import {
   pingStreamBatch,
   prefetchStreamsForMedia,
   rankStreamsByResponsiveness,
+  resetStreamAndServerHealthCaches,
   sortStreamsByDecreasingQuality,
   STREAMING_CATALOG_COUNTRIES,
   STREAMING_CATALOG_SERVICES,
@@ -1577,28 +1578,12 @@ export const App: React.FC = () => {
     };
   }, [searchQuery, addons, catalogShelves]);
 
-  // Open Movie / Series Details Page & enrich with episodes, sorted streams, and similar titles
-  const openItemDossier = useCallback(
-    async (item: StremioMediaItem) => {
-      if (!currentUser) {
-        setAuthModalOpen(true);
-        return;
-      }
-      setDossierItem(item);
-      setDossierPendingPlayRequest(null);
-      lastServerCheckToastMediaIdRef.current = null;
-      setDossierSelectedSeason(1);
-      setDossierEpisodeQuery('');
-      setDossierShowStreams(false);
-      setDossierProviderCategory('all');
-      setDossierLoadingMeta(true);
-      setDossierLoadingStreams(true);
-      setDossierStreams([]);
-      setDossierSimilarPool([]);
-      if (dossierScrollRef.current) {
-        dossierScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
-      }
-
+  const runDossierStreamCheck = useCallback(
+    async (
+      videoIdToFetch: string,
+      mediaContext: StremioMediaItem,
+      forceFresh = false,
+    ) => {
       const mergeIncomingWithMeasured = (
         prevList: StremioStreamItem[],
         incomingList: StremioStreamItem[],
@@ -1649,152 +1634,206 @@ export const App: React.FC = () => {
       };
 
       let firstWaveBenchmarked = false;
-      const runProgressiveStreamFetch = async (
-        videoIdToFetch: string,
-        mediaContext: StremioMediaItem,
-      ) => {
-        const handlePartialWave = (partialWave: StremioStreamItem[]) => {
-          const initialWave = applyCachedServerHealth(
-            sortStreamsByDecreasingQuality(partialWave),
-          );
-          if (initialWave.length === 0) return;
-          setDossierLoadingStreams(false);
-          setDossierStreams((prev) => mergeIncomingWithMeasured(prev, initialWave));
-
-          if (!firstWaveBenchmarked && initialWave.some((s) => s.kind === 'direct')) {
-            firstWaveBenchmarked = true;
-            setDossierBenchmarkingServers(true);
-            rankStreamsByResponsiveness(initialWave)
-              .then((rankedWave) => {
-                setDossierStreams((prev) =>
-                  prev.length > 0
-                    ? mergeIncomingWithMeasured(prev, mergeIncomingWithMeasured(rankedWave, prev))
-                    : rankedWave,
-                );
-              })
-              .catch(() => {});
-          }
-        };
-
-        const streams = await fetchStreamsFromAddons(
-          addons,
-          mediaContext.type,
-          videoIdToFetch,
-          mediaContext,
-          handlePartialWave,
+      const handlePartialWave = (partialWave: StremioStreamItem[]) => {
+        const initialWave = applyCachedServerHealth(
+          sortStreamsByDecreasingQuality(partialWave),
         );
-        const finalSorted = applyCachedServerHealth(
-          sortStreamsByDecreasingQuality(streams),
-        );
-        setDossierStreams((prev) => mergeIncomingWithMeasured(prev, finalSorted));
+        if (initialWave.length === 0) return;
         setDossierLoadingStreams(false);
+        setDossierStreams((prev) => mergeIncomingWithMeasured(prev, initialWave));
 
-        if (finalSorted.length > 0) {
+        if (!firstWaveBenchmarked && initialWave.some((s) => s.kind === 'direct')) {
+          firstWaveBenchmarked = true;
           setDossierBenchmarkingServers(true);
-          rankStreamsByResponsiveness(finalSorted)
-            .then(async (ranked) => {
+          rankStreamsByResponsiveness(initialWave, undefined, { forceFresh })
+            .then((rankedWave) => {
               setDossierStreams((prev) =>
-                prev.length > 0 ? mergeIncomingWithMeasured(prev, ranked) : ranked,
-              );
-
-              const topUnpinged = ranked
-                .filter(
-                  (s) =>
-                    s.kind === 'direct' &&
-                    !s.isPromo &&
-                    Boolean(s.url) &&
-                    !s.serverStatusBadge,
-                )
-                .slice(0, 18);
-              let finalVerified = ranked;
-              if (topUnpinged.length > 0) {
-                const metricsMap = await pingStreamBatch(topUnpinged);
-                if (metricsMap.size > 0) {
-                  finalVerified = sortStreamsByDecreasingQuality(
-                    ranked
-                      .map((s) => {
-                        const m = metricsMap.get(s.id);
-                        if (!m) return s;
-                        const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
-                          (m.statusBadge || '').trim(),
-                        );
-                        return {
-                          ...s,
-                          ttfbMs: m.ttfbMs,
-                          speedMbps: m.speedMbps || s.speedMbps,
-                          responsivenessScore: m.responsivenessScore || s.responsivenessScore,
-                          serverStatusBadge: m.statusBadge,
-                          unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
-                          supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
-                          resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
-                        };
-                      })
-                      .filter((s) => !isOfflineStream(s)),
-                  );
-                  setDossierStreams((prev) =>
-                    prev.length > 0
-                      ? sortStreamsByDecreasingQuality(
-                          prev
-                            .map((s) => {
-                              const m = metricsMap.get(s.id);
-                              if (!m) return s;
-                              const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
-                                (m.statusBadge || '').trim(),
-                              );
-                              return {
-                                ...s,
-                                ttfbMs: m.ttfbMs,
-                                speedMbps: m.speedMbps || s.speedMbps,
-                                responsivenessScore:
-                                  m.responsivenessScore || s.responsivenessScore,
-                                serverStatusBadge: m.statusBadge,
-                                unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
-                                supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
-                                resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
-                              };
-                            })
-                            .filter((s) => !isOfflineStream(s)),
-                        )
-                      : finalVerified,
-                  );
-                }
-              }
-
-              if (mediaContext.type === 'movie' && mediaContext.runtime) {
-                const { validStreams } = await filterMismatchedRuntimeHlsStreamsInBrowser(
-                  finalVerified,
-                  mediaContext,
-                );
-                if (validStreams.length !== finalVerified.length) {
-                  finalVerified = validStreams;
-                  setDossierStreams((prev) =>
-                    applyCachedServerHealth(prev).filter((s) => !isOfflineStream(s)),
-                  );
-                }
-              }
-
-              setDossierBenchmarkingServers(false);
-              setPlayingSession((prevSession) => {
-                if (prevSession && prevSession.media.id === mediaContext.id) {
-                  return {
-                    ...prevSession,
-                    streams: applyCachedServerHealth(finalVerified),
-                  };
-                }
-                return prevSession;
-              });
-              triggerServerCheckCompleteToast(
-                mediaContext.id,
-                'Server checkup complete · Best streams ready',
+                prev.length > 0
+                  ? mergeIncomingWithMeasured(prev, mergeIncomingWithMeasured(rankedWave, prev))
+                  : rankedWave,
               );
             })
-            .catch(() => {
-              setDossierBenchmarkingServers(false);
-            });
-        } else {
-          setDossierBenchmarkingServers(false);
+            .catch(() => {});
         }
       };
+
+      const streams = await fetchStreamsFromAddons(
+        addons,
+        mediaContext.type,
+        videoIdToFetch,
+        mediaContext,
+        handlePartialWave,
+        { forceFresh },
+      );
+      const finalSorted = applyCachedServerHealth(
+        sortStreamsByDecreasingQuality(streams),
+      );
+      setDossierStreams((prev) => mergeIncomingWithMeasured(prev, finalSorted));
+      setDossierLoadingStreams(false);
+
+      if (finalSorted.length > 0) {
+        setDossierBenchmarkingServers(true);
+        rankStreamsByResponsiveness(finalSorted, undefined, { forceFresh })
+          .then(async (ranked) => {
+            setDossierStreams((prev) =>
+              prev.length > 0 ? mergeIncomingWithMeasured(prev, ranked) : ranked,
+            );
+
+            const topUnpinged = ranked
+              .filter(
+                (s) =>
+                  s.kind === 'direct' &&
+                  !s.isPromo &&
+                  Boolean(s.url) &&
+                  (forceFresh || !s.serverStatusBadge),
+              )
+              .slice(0, 18);
+            let finalVerified = ranked;
+            if (topUnpinged.length > 0) {
+              const metricsMap = await pingStreamBatch(topUnpinged, undefined, {
+                forceFresh,
+              });
+              if (metricsMap.size > 0) {
+                finalVerified = sortStreamsByDecreasingQuality(
+                  ranked
+                    .map((s) => {
+                      const m = metricsMap.get(s.id);
+                      if (!m) return s;
+                      const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
+                        (m.statusBadge || '').trim(),
+                      );
+                      return {
+                        ...s,
+                        ttfbMs: m.ttfbMs,
+                        speedMbps: m.speedMbps || s.speedMbps,
+                        responsivenessScore: m.responsivenessScore || s.responsivenessScore,
+                        serverStatusBadge: m.statusBadge,
+                        unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
+                        supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
+                        resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
+                      };
+                    })
+                    .filter((s) => !isOfflineStream(s)),
+                );
+                setDossierStreams((prev) =>
+                  prev.length > 0
+                    ? sortStreamsByDecreasingQuality(
+                        prev
+                          .map((s) => {
+                            const m = metricsMap.get(s.id);
+                            if (!m) return s;
+                            const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
+                              (m.statusBadge || '').trim(),
+                            );
+                            return {
+                              ...s,
+                              ttfbMs: m.ttfbMs,
+                              speedMbps: m.speedMbps || s.speedMbps,
+                              responsivenessScore:
+                                m.responsivenessScore || s.responsivenessScore,
+                              serverStatusBadge: m.statusBadge,
+                              unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
+                              supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
+                              resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
+                            };
+                          })
+                          .filter((s) => !isOfflineStream(s)),
+                      )
+                    : finalVerified,
+                );
+              }
+            }
+
+            if (mediaContext.type === 'movie' && mediaContext.runtime) {
+              const { validStreams } = await filterMismatchedRuntimeHlsStreamsInBrowser(
+                finalVerified,
+                mediaContext,
+              );
+              if (validStreams.length !== finalVerified.length) {
+                finalVerified = validStreams;
+                setDossierStreams((prev) =>
+                  applyCachedServerHealth(prev).filter((s) => !isOfflineStream(s)),
+                );
+              }
+            }
+
+            setDossierBenchmarkingServers(false);
+            setPlayingSession((prevSession) => {
+              if (prevSession && prevSession.media.id === mediaContext.id) {
+                return {
+                  ...prevSession,
+                  streams: applyCachedServerHealth(finalVerified),
+                };
+              }
+              return prevSession;
+            });
+            triggerServerCheckCompleteToast(
+              mediaContext.id,
+              forceFresh
+                ? 'Servers reset & rechecked · Fresh streams ready'
+                : 'Server checkup complete · Best streams ready',
+            );
+          })
+          .catch(() => {
+            setDossierBenchmarkingServers(false);
+          });
+      } else {
+        setDossierBenchmarkingServers(false);
+      }
+    },
+    [addons, triggerServerCheckCompleteToast],
+  );
+
+  // Manual Reset Server Quality Check button handler (clears all stream & health caches and re-fetches/re-tests all servers)
+  const handleResetDossierServerCheck = useCallback(async () => {
+    if (!dossierItem) return;
+    const baseImdbOrId = dossierItem.imdbId || dossierItem.id;
+    const seasonEpisode =
+      dossierItem.type === 'series'
+        ? dossierItem.videos.find((v) => v.season === dossierSelectedSeason) ??
+          dossierItem.videos[0]
+        : undefined;
+    const targetVideoId =
+      dossierItem.type === 'series'
+        ? seasonEpisode?.id || (baseImdbOrId.startsWith('tt') ? `${baseImdbOrId}:1:1` : '')
+        : baseImdbOrId;
+    if (!targetVideoId) return;
+
+    lastServerCheckToastMediaIdRef.current = null;
+    resetStreamAndServerHealthCaches(targetVideoId);
+    setDossierProviderCategory('all');
+    setDossierStreams([]);
+    setDossierLoadingStreams(true);
+    setDossierBenchmarkingServers(true);
+    await runDossierStreamCheck(targetVideoId, dossierItem, true);
+  }, [dossierItem, dossierSelectedSeason, runDossierStreamCheck]);
+
+  // Open Movie / Series Details Page & enrich with episodes, sorted streams, and similar titles
+  const openItemDossier = useCallback(
+    async (item: StremioMediaItem) => {
+      if (!currentUser) {
+        setAuthModalOpen(true);
+        return;
+      }
+      setDossierItem(item);
+      setDossierPendingPlayRequest(null);
+      lastServerCheckToastMediaIdRef.current = null;
+      setDossierSelectedSeason(1);
+      setDossierEpisodeQuery('');
+      setDossierShowStreams(false);
+      setDossierProviderCategory('all');
+      setDossierLoadingMeta(true);
+      setDossierLoadingStreams(true);
+      setDossierStreams([]);
+      setDossierSimilarPool([]);
+      if (dossierScrollRef.current) {
+        dossierScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+
+      const runProgressiveStreamFetch = (
+        videoIdToFetch: string,
+        mediaContext: StremioMediaItem,
+      ) => runDossierStreamCheck(videoIdToFetch, mediaContext, false);
 
       const baseImdbOrId = item.imdbId || item.id;
       const earlyTargetVideoId =
@@ -1925,7 +1964,7 @@ export const App: React.FC = () => {
         });
       }
     },
-    [addons, currentUser, triggerServerCheckCompleteToast],
+    [addons, currentUser, runDossierStreamCheck],
   );
 
   // Start screening an item
@@ -5256,7 +5295,10 @@ export const App: React.FC = () => {
             <div
               className="dossier-hero-banner details-hero-banner"
               style={{
-                backgroundImage: `linear-gradient(180deg, rgba(8,10,16,0.45) 0%, rgba(10,12,20,0.92) 78%, #0a0c14 100%), url(${dossierItem.background || dossierItem.poster || ''})`,
+                backgroundImage:
+                  dossierItem.background || dossierItem.poster
+                    ? `linear-gradient(180deg, rgba(9,11,18,0.44) 0%, rgba(9,11,18,0.88) 74%, #090b12 95%, #090b12 100%), url("${dossierItem.background || dossierItem.poster}")`
+                    : 'linear-gradient(180deg, #0d111c 0%, #090b12 100%)',
               }}
             >
               <div className="details-hero-inner">
@@ -5417,6 +5459,28 @@ export const App: React.FC = () => {
                           : dossierBenchmarkingServers
                             ? `Testing Servers (${dossierStreams.length})…`
                             : `Servers & Quality (${dossierStreams.length})`}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="glass-secondary-btn"
+                      disabled={dossierLoadingStreams || dossierBenchmarkingServers}
+                      onClick={() => {
+                        void handleResetDossierServerCheck();
+                      }}
+                      title="Clear cached server checks and re-fetch & test all servers from scratch"
+                    >
+                      <RefreshCw
+                        size={15}
+                        className={
+                          dossierLoadingStreams || dossierBenchmarkingServers ? 'spin-icon' : ''
+                        }
+                      />
+                      <span>
+                        {dossierLoadingStreams || dossierBenchmarkingServers
+                          ? 'Checking Servers…'
+                          : 'Reset Server Check'}
                       </span>
                     </button>
 
@@ -5659,13 +5723,44 @@ export const App: React.FC = () => {
                       marginBottom: 10,
                     }}
                   >
-                    <span className="drawer-label" style={{ marginBottom: 0 }}>
-                      {dossierLoadingStreams
-                        ? 'Finding best quality streams…'
-                        : dossierBenchmarkingServers
-                          ? `Benchmarking Servers in Background (${dossierStreams.length})…`
-                          : `Available Servers (${filteredDossierStreams.length})`}
-                    </span>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span className="drawer-label" style={{ marginBottom: 0 }}>
+                        {dossierLoadingStreams
+                          ? 'Finding best quality streams…'
+                          : dossierBenchmarkingServers
+                            ? `Benchmarking Servers in Background (${dossierStreams.length})…`
+                            : `Available Servers (${filteredDossierStreams.length})`}
+                      </span>
+                      <button
+                        type="button"
+                        className="mini-refresh-btn"
+                        disabled={dossierLoadingStreams || dossierBenchmarkingServers}
+                        onClick={() => {
+                          void handleResetDossierServerCheck();
+                        }}
+                        title="Reset server quality check and re-fetch all servers"
+                      >
+                        <RefreshCw
+                          size={12}
+                          style={{ marginRight: 5, verticalAlign: 'middle' }}
+                          className={
+                            dossierLoadingStreams || dossierBenchmarkingServers
+                              ? 'spin-icon'
+                              : ''
+                          }
+                        />
+                        {dossierLoadingStreams || dossierBenchmarkingServers
+                          ? 'Checking…'
+                          : 'Reset Server Check'}
+                      </button>
+                    </div>
                     {dossierProviderCategories.length > 1 && (
                       <div
                         className="button-strip compact provider-category-tabs"

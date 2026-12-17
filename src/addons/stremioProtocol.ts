@@ -2307,11 +2307,17 @@ async function cachedJsonFetch<T = unknown>(
   url: string,
   ttlMs: number,
   signal?: AbortSignal,
+  forceFresh = false,
 ): Promise<T> {
   const now = Date.now();
-  const hit = CLIENT_JSON_CACHE.get(url);
-  if (hit && hit.expiresAt > now) {
-    return hit.data as T;
+  if (!forceFresh) {
+    const hit = CLIENT_JSON_CACHE.get(url);
+    if (hit && hit.expiresAt > now) {
+      return hit.data as T;
+    }
+  } else {
+    CLIENT_JSON_CACHE.delete(url);
+    CLIENT_INFLIGHT.delete(url);
   }
 
   const withSignalRace = (basePromise: Promise<T>): Promise<T> => {
@@ -2357,6 +2363,7 @@ async function cachedJsonFetch<T = unknown>(
         const directResp = await fetch(url, {
           method: 'GET',
           headers: { Accept: 'application/json' },
+          ...(forceFresh ? { cache: 'no-store' as RequestCache } : {}),
           signal,
         });
         if (directResp.ok) {
@@ -2371,14 +2378,16 @@ async function cachedJsonFetch<T = unknown>(
       try {
         const authToken = getClientAuthToken();
         const backendOrigin = getCloudBackendOrigin();
+        const freshQuery = forceFresh ? '&fresh=1' : '';
         const proxyResp = await fetch(
-          `${backendOrigin}/api/stremio-proxy?url=${encodeURIComponent(url)}`,
+          `${backendOrigin}/api/stremio-proxy?url=${encodeURIComponent(url)}${freshQuery}`,
           {
             method: 'GET',
             headers: {
               Accept: 'application/json',
               ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
             },
+            ...(forceFresh ? { cache: 'no-store' as RequestCache } : {}),
             signal,
           },
         );
@@ -2394,6 +2403,7 @@ async function cachedJsonFetch<T = unknown>(
       response = await fetch(url, {
         method: 'GET',
         headers: { Accept: 'application/json' },
+        ...(forceFresh ? { cache: 'no-store' as RequestCache } : {}),
         signal,
       });
     }
@@ -2816,13 +2826,84 @@ export function getStreamProviderGroupRank(
   }
 }
 
+/**
+ * Clears cached addon stream responses, server health/ping badges, offline marks, media probes,
+ * and browser HLS duration probes so a manual "Reset Server Check" re-fetches and re-tests every server from scratch.
+ */
+export function resetStreamAndServerHealthCaches(videoId?: string): void {
+  clientServerHealthCache.clear();
+  clientProbeCache.clear();
+  clientHlsDurationCache.clear();
+
+  if (videoId) {
+    const encodedId = encodeURIComponent(videoId);
+    const idToken = `::${videoId}::`;
+    for (const key of Array.from(streamListCache.keys())) {
+      if (key.includes(idToken)) {
+        streamListCache.delete(key);
+      }
+    }
+    for (const key of Array.from(inFlightStreamFetches.keys())) {
+      if (key.includes(idToken)) {
+        inFlightStreamFetches.delete(key);
+      }
+    }
+    for (const key of Array.from(inFlightPartialListeners.keys())) {
+      if (key.includes(idToken)) {
+        inFlightPartialListeners.delete(key);
+      }
+    }
+    for (const key of Array.from(partialStreamSnapshots.keys())) {
+      if (key.includes(idToken)) {
+        partialStreamSnapshots.delete(key);
+      }
+    }
+    for (const urlKey of Array.from(CLIENT_JSON_CACHE.keys())) {
+      if (
+        urlKey.includes('/stream/') &&
+        (urlKey.includes(videoId) || urlKey.includes(encodedId))
+      ) {
+        CLIENT_JSON_CACHE.delete(urlKey);
+      }
+    }
+    for (const urlKey of Array.from(CLIENT_INFLIGHT.keys())) {
+      if (
+        urlKey.includes('/stream/') &&
+        (urlKey.includes(videoId) || urlKey.includes(encodedId))
+      ) {
+        CLIENT_INFLIGHT.delete(urlKey);
+      }
+    }
+  } else {
+    streamListCache.clear();
+    inFlightStreamFetches.clear();
+    inFlightPartialListeners.clear();
+    partialStreamSnapshots.clear();
+    for (const urlKey of Array.from(CLIENT_JSON_CACHE.keys())) {
+      if (urlKey.includes('/stream/')) {
+        CLIENT_JSON_CACHE.delete(urlKey);
+      }
+    }
+    for (const urlKey of Array.from(CLIENT_INFLIGHT.keys())) {
+      if (urlKey.includes('/stream/')) {
+        CLIENT_INFLIGHT.delete(urlKey);
+      }
+    }
+  }
+}
+
 export async function fetchStreamsFromAddons(
   addons: InstalledAddon[],
   mediaType: string,
   videoId: string,
   mediaItem?: StremioMediaItem,
   onPartialStreams?: (partialStreams: StremioStreamItem[]) => void,
+  options?: { forceFresh?: boolean },
 ): Promise<StremioStreamItem[]> {
+  const forceFresh = Boolean(options?.forceFresh);
+  if (forceFresh) {
+    resetStreamAndServerHealthCaches(videoId);
+  }
   const streamAddons = addons.filter(
     (a) =>
       a.enabled &&
@@ -2912,7 +2993,7 @@ export async function fetchStreamsFromAddons(
         try {
           payload = await cachedJsonFetch<{
             streams?: Array<Record<string, unknown>>;
-          }>(check.normalizedUrl, 600_000, abortCtrl.signal);
+          }>(check.normalizedUrl, 600_000, abortCtrl.signal, forceFresh);
         } finally {
           clearTimeout(timeoutId);
         }
@@ -3632,7 +3713,9 @@ export function applyCachedServerHealth(
 export async function rankStreamsByResponsiveness(
   streams: StremioStreamItem[],
   explicitToken?: string,
+  options?: { forceFresh?: boolean },
 ): Promise<StremioStreamItem[]> {
+  const forceFresh = Boolean(options?.forceFresh);
   const sortedBase = applyCachedServerHealth(sortStreamsByDecreasingQuality(streams));
   const allDirect = sortedBase.filter(
     (s) =>
@@ -3752,7 +3835,7 @@ export async function rankStreamsByResponsiveness(
     const uncachedCandidates: StremioStreamItem[] = [];
 
     for (const c of directCandidates) {
-      const cached = c.url ? clientServerHealthCache.get(c.url) : undefined;
+      const cached = !forceFresh && c.url ? clientServerHealthCache.get(c.url) : undefined;
       if (cached && cached.expiresAt > now && cached.metric.speedMbps > 0) {
         metricById.set(c.id, { ...cached.metric, id: c.id });
       } else {
@@ -3771,6 +3854,7 @@ export async function rankStreamsByResponsiveness(
           ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
         },
         body: JSON.stringify({
+          ...(forceFresh ? { fresh: true } : {}),
           candidates: uncachedCandidates.map((c) => ({
             id: c.id,
             url: c.url,
@@ -3916,7 +4000,9 @@ export async function rankStreamsByResponsiveness(
 export async function pingStreamBatch(
   candidates: StremioStreamItem[],
   explicitToken?: string,
+  options?: { forceFresh?: boolean },
 ): Promise<Map<string, ServerHealthMetric>> {
+  const forceFresh = Boolean(options?.forceFresh);
   const resultMap = new Map<string, ServerHealthMetric>();
   const validCandidates = candidates
     .filter(
@@ -3934,7 +4020,7 @@ export async function pingStreamBatch(
   const now = Date.now();
   const uncachedCandidates: StremioStreamItem[] = [];
   for (const c of validCandidates) {
-    const cached = c.url ? clientServerHealthCache.get(c.url) : undefined;
+    const cached = !forceFresh && c.url ? clientServerHealthCache.get(c.url) : undefined;
     if (cached && cached.expiresAt > now) {
       resultMap.set(c.id, { ...cached.metric, id: c.id });
     } else {
@@ -3958,6 +4044,7 @@ export async function pingStreamBatch(
       },
       body: JSON.stringify({
         pingOnly: true,
+        ...(forceFresh ? { fresh: true } : {}),
         candidates: uncachedCandidates.map((c) => ({
           id: c.id,
           url: c.url,

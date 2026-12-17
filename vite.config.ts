@@ -1995,11 +1995,23 @@ export function registerStreamzApiMiddlewares(
         ttlSec = 600; // 10 min for subtitles
       }
 
-      const { data, cacheStatus } = await globalCache.getOrFetch<unknown>(
-        `stremio:${targetUrl}`,
-        ttlSec,
-        () => safeUpstreamJsonFetch(targetUrl),
-      );
+      const forceFreshProxy =
+        urlObj.searchParams.get('fresh') === '1' && targetUrl.includes('/stream/');
+      let data: unknown;
+      let cacheStatus: string;
+      if (forceFreshProxy) {
+        data = await safeUpstreamJsonFetch(targetUrl);
+        globalCache.setSync(`stremio:${targetUrl}`, data, ttlSec);
+        cacheStatus = 'BYPASS-FRESH';
+      } else {
+        const fetched = await globalCache.getOrFetch<unknown>(
+          `stremio:${targetUrl}`,
+          ttlSec,
+          () => safeUpstreamJsonFetch(targetUrl),
+        );
+        data = fetched.data;
+        cacheStatus = fetched.cacheStatus;
+      }
 
       sendJson(
         res,
@@ -2007,7 +2019,7 @@ export function registerStreamzApiMiddlewares(
         data,
         {
           'X-Cache': cacheStatus,
-          'Cache-Control': `public, max-age=${ttlSec}`,
+          'Cache-Control': forceFreshProxy ? 'no-store' : `public, max-age=${ttlSec}`,
         },
         req,
       );
@@ -2168,9 +2180,11 @@ export function registerStreamzApiMiddlewares(
       const body = await readJsonBody<{
         candidates?: Array<{ id?: string; url?: string; sizeBytes?: number }>;
         pingOnly?: boolean;
+        fresh?: boolean;
       }>(req);
 
       const isPingOnly = Boolean(body?.pingOnly);
+      const forceFresh = Boolean(body?.fresh);
       const maxBatchSize = isPingOnly ? 20 : 6;
       const rawCandidates = Array.isArray(body?.candidates)
         ? body.candidates.slice(0, maxBatchSize)
@@ -2196,18 +2210,20 @@ export function registerStreamzApiMiddlewares(
           }
 
           const cacheKey = `health:${rawUrl}`;
-          const cached = globalCache.getSync<{
-            id: string;
-            ok: boolean;
-            unreachable: boolean;
-            isHttps: boolean;
-            supportsByteRange?: boolean;
-            resolvedUrl: string;
-            ttfbMs: number;
-            speedMbps: number;
-            responsivenessScore: number;
-            statusBadge: string;
-          }>(cacheKey);
+          const cached = forceFresh
+            ? undefined
+            : globalCache.getSync<{
+                id: string;
+                ok: boolean;
+                unreachable: boolean;
+                isHttps: boolean;
+                supportsByteRange?: boolean;
+                resolvedUrl: string;
+                ttfbMs: number;
+                speedMbps: number;
+                responsivenessScore: number;
+                statusBadge: string;
+              }>(cacheKey);
           if (cached) {
             return { ...cached, id };
           }

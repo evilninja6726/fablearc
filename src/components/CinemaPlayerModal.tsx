@@ -61,6 +61,7 @@ import {
   ProbedAudioTrack,
   probeMediaStream,
   rankStreamsByResponsiveness,
+  resetStreamAndServerHealthCaches,
   sortAudioTracksByLanguagePriority,
   sortStreamsByDecreasingQuality,
   StremioEpisodeVideo,
@@ -492,6 +493,8 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
   }, [activeVideoId, initialStreams, initialTargetId]);
   const [loadingStreams, setLoadingStreams] = useState(false);
   const [loadingMoreProviders, setLoadingMoreProviders] = useState(false);
+  const [serverRecheckNonce, setServerRecheckNonce] = useState(0);
+  const forceFreshServerRecheckRef = useRef(false);
   const [activeStream, setActiveStream] = useState<StremioStreamItem | null>(() => {
     if (initialStream) return initialStream;
     const preRanked = initialStreams?.find((s) => s.isTopResponsive && !s.unreachable);
@@ -964,7 +967,9 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
   // Fetch streams (sorted in decreasing order of quality) & subtitles when activeVideoId changes
   useEffect(() => {
     let cancelled = false;
-    const isInitialTargetEpisode = activeVideoId === initialTargetId;
+    const isManualFreshRecheck = forceFreshServerRecheckRef.current;
+    forceFreshServerRecheckRef.current = false;
+    const isInitialTargetEpisode = activeVideoId === initialTargetId && !isManualFreshRecheck;
     const effectiveInitialStream = isInitialTargetEpisode ? initialStream : undefined;
 
     if (lastLoadedVideoIdRef.current !== activeVideoId) {
@@ -975,16 +980,25 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     }
 
     // Ping at most the top 18 un-pinged direct streams after a 2s startup delay so background pings never compete with <video> startup
-    const pingRemainingServersInPlace = async (baseList: StremioStreamItem[]) => {
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 2000));
+    const pingRemainingServersInPlace = async (
+      baseList: StremioStreamItem[],
+      forceFresh = false,
+    ) => {
+      await new Promise<void>((resolve) =>
+        window.setTimeout(resolve, forceFresh ? 400 : 2000),
+      );
       if (cancelled) return;
       const topUnpinged = baseList
         .filter(
-          (s) => s.kind === 'direct' && !s.isPromo && Boolean(s.url) && !s.serverStatusBadge,
+          (s) =>
+            s.kind === 'direct' &&
+            !s.isPromo &&
+            Boolean(s.url) &&
+            (forceFresh || !s.serverStatusBadge),
         )
         .slice(0, 18);
       if (topUnpinged.length === 0) return;
-      const metricsMap = await pingStreamBatch(topUnpinged);
+      const metricsMap = await pingStreamBatch(topUnpinged, undefined, { forceFresh });
       if (cancelled) return;
       if (metricsMap.size > 0) {
         setStreams((prev) =>
@@ -1017,10 +1031,11 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     const rankWithTimeout = async (
       candidateList: StremioStreamItem[],
       timeoutMs = 4500,
+      forceFresh = false,
     ): Promise<StremioStreamItem[]> => {
       try {
         return await Promise.race([
-          rankStreamsByResponsiveness(candidateList),
+          rankStreamsByResponsiveness(candidateList, undefined, { forceFresh }),
           new Promise<StremioStreamItem[]>((resolve) =>
             window.setTimeout(() => resolve(candidateList), timeoutMs),
           ),
@@ -1159,6 +1174,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
 
     const loadStreams = async () => {
       if (
+        !isManualFreshRecheck &&
         initialStreams &&
         initialStreams.length > 0 &&
         activeVideoId === initialTargetId
@@ -1242,7 +1258,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
         );
 
         // Benchmark first wave non-blocking in the background to annotate ping badges
-        rankWithTimeout(waveList, 2500)
+        rankWithTimeout(waveList, 2500, isManualFreshRecheck)
           .then((rankedWave) => {
             if (cancelled || rankedWave.length === 0) return;
             setStreams((prev) =>
@@ -1271,6 +1287,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
             setStreams((prev) => mergeWithMeasuredMetrics(prev, sortedPartial));
             void handleFirstWavePlayback(sortedPartial);
           },
+          { forceFresh: isManualFreshRecheck },
         );
         if (cancelled) return;
         const sorted = applyCachedServerHealth(sortStreamsByDecreasingQuality(resolved));
@@ -1292,11 +1309,13 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
           return effectiveInitialStream ?? pickBestPlayableStream(sorted);
         });
 
-        rankStreamsByResponsiveness(sorted)
+        rankStreamsByResponsiveness(sorted, undefined, {
+          forceFresh: isManualFreshRecheck,
+        })
           .then((ranked) => {
             if (cancelled || ranked.length === 0) return;
             setStreams((prev) => mergeWithMeasuredMetrics(ranked, prev));
-            void pingRemainingServersInPlace(ranked);
+            void pingRemainingServersInPlace(ranked, isManualFreshRecheck);
           })
           .catch(() => {});
       } finally {
@@ -1321,7 +1340,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeVideoId]);
+  }, [activeVideoId, serverRecheckNonce]);
 
   // Bless/unlock HTMLAudioElement on initial mount gesture so async audio.play() after /api/media-probe is never blocked by Autoplay Policy
   useEffect(() => {
@@ -5711,13 +5730,42 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                   </>
                 )}
               </div>
-              <button
-                type="button"
-                className="player-icon-btn small"
-                onClick={() => setActivePopover(null)}
-              >
-                <X size={16} />
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                {activePopover === 'quality' && (
+                  <button
+                    type="button"
+                    className="mini-refresh-btn"
+                    disabled={loadingStreams || loadingMoreProviders}
+                    onClick={() => {
+                      resetStreamAndServerHealthCaches(activeVideoId);
+                      failedStreamIdsRef.current.clear();
+                      probedHlsRuntimeUrlsRef.current.clear();
+                      setStreams([]);
+                      setSelectedProviderCategory('all');
+                      forceFreshServerRecheckRef.current = true;
+                      setServerRecheckNonce((n) => n + 1);
+                      setFailoverToast('Resetting & re-checking all servers…');
+                    }}
+                    title="Clear cached server checks and re-fetch & test all servers from scratch"
+                  >
+                    <RefreshCw
+                      size={12}
+                      style={{ marginRight: 5, verticalAlign: 'middle' }}
+                      className={loadingStreams || loadingMoreProviders ? 'spin-icon' : ''}
+                    />
+                    {loadingStreams || loadingMoreProviders
+                      ? 'Checking…'
+                      : 'Reset Server Check'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="player-icon-btn small"
+                  onClick={() => setActivePopover(null)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
             </div>
 
             {/* 1. QUALITY / STREAMS DROPDOWN (Categorized by Provider & Sorted by Quality + Multi-Audio) */}
