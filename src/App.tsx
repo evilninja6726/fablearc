@@ -45,7 +45,6 @@ import {
   fetchMetaFromAddons,
   fetchStreamsFromAddons,
   fetchStremioManifest,
-  filterMismatchedRuntimeHlsStreamsInBrowser,
   getStreamProviderCategory,
   InstalledAddon,
   isOfflineStream,
@@ -1744,19 +1743,6 @@ export const App: React.FC = () => {
               }
             }
 
-            if (mediaContext.type === 'movie' && mediaContext.runtime) {
-              const { validStreams } = await filterMismatchedRuntimeHlsStreamsInBrowser(
-                finalVerified,
-                mediaContext,
-              );
-              if (validStreams.length !== finalVerified.length) {
-                finalVerified = validStreams;
-                setDossierStreams((prev) =>
-                  applyCachedServerHealth(prev).filter((s) => !isOfflineStream(s)),
-                );
-              }
-            }
-
             setDossierBenchmarkingServers(false);
             setPlayingSession((prevSession) => {
               if (prevSession && prevSession.media.id === mediaContext.id) {
@@ -1934,35 +1920,6 @@ export const App: React.FC = () => {
       } else {
         await earlyStreamPromise;
       }
-
-      // Browser-direct HLS `.m3u8` runtime pre-filter (`0.00 MB` Render bandwidth):
-      // Once `finalItem.runtime` is hydrated from Cinemeta, verify HLS `#EXTINF` durations directly against the CDN
-      // and prune blind-echo wrong-movie streams before the user even clicks Play!
-      if (finalItem.type === 'movie' && finalItem.runtime) {
-        setDossierStreams((currentList) => {
-          if (currentList.length > 0) {
-            void filterMismatchedRuntimeHlsStreamsInBrowser(currentList, finalItem).then(
-              ({ rejectedStreamIds, rejectedUrls }) => {
-                if (rejectedStreamIds.size === 0 && rejectedUrls.size === 0) return;
-                const prune = (list: StremioStreamItem[]) =>
-                  list.filter(
-                    (s) =>
-                      !rejectedStreamIds.has(s.id) &&
-                      !(s.url && rejectedUrls.has(s.url)) &&
-                      !(s.resolvedDirectUrl && rejectedUrls.has(s.resolvedDirectUrl)),
-                  );
-                setDossierStreams((prev) => prune(prev));
-                setPlayingSession((prevSession) =>
-                  prevSession && prevSession.media.id === finalItem.id && prevSession.streams
-                    ? { ...prevSession, streams: prune(prevSession.streams) }
-                    : prevSession,
-                );
-              },
-            );
-          }
-          return currentList;
-        });
-      }
     },
     [addons, currentUser, runDossierStreamCheck],
   );
@@ -1992,19 +1949,6 @@ export const App: React.FC = () => {
         streams: preloadedStreams,
         resumeSec,
       });
-      // Non-blocking runtime hydration for movies launched directly from a poster card without opening Details first
-      if (targetItem.type === 'movie' && !targetItem.runtime) {
-        fetchMetaFromAddons(addons, targetItem.type, targetItem.id, targetItem)
-          .then((enriched) => {
-            if (!enriched?.runtime) return;
-            setPlayingSession((prev) =>
-              prev && prev.media.id === targetItem.id
-                ? { ...prev, media: { ...prev.media, runtime: enriched.runtime } }
-                : prev,
-            );
-          })
-          .catch(() => {});
-      }
     },
     [addons, currentUser],
   );

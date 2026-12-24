@@ -1504,16 +1504,17 @@ describe('Strict Stream Media Matching & No-Seek End-of-List Ordering', () => {
       }),
     ).toBe(true);
 
-    // Single-word strictness ("Dune" rejects yearless "Dune.Prophecy.1080p") & AKA alias validation
+    // Keep streams whose movie name and year match even when extra subtitle/tagline/uploader lines or non-matching URL basenames are present
     expect(
       isStreamMatchingRequestedMedia({
         mediaType: 'movie',
-        videoId: 'tt1160419',
-        mediaItem: { id: 'tt1160419', name: 'Dune', releaseInfo: '2021' },
-        streamName: 'CNCVerse',
-        streamTitle: 'Dune.Prophecy.1080p.WEB-DL.mkv',
+        videoId: 'tt9389998',
+        mediaItem: { id: 'tt9389998', name: 'Pushpa', releaseInfo: '2021' },
+        streamName: 'HdHub 1080p',
+        streamTitle: 'Pushpa: The Rise - Part 1 (2021) 1080p Multi-Audio WEB-DL.mkv',
+        streamUrl: 'https://cdn.example.com/files/custom-random-tag.mp4',
       }),
-    ).toBe(false);
+    ).toBe(true);
     expect(
       isStreamMatchingRequestedMedia({
         mediaType: 'movie',
@@ -1528,31 +1529,29 @@ describe('Strict Stream Media Matching & No-Seek End-of-List Ordering', () => {
         mediaType: 'movie',
         videoId: 'tt8178634',
         mediaItem: { id: 'tt8178634', name: 'RRR', releaseInfo: '2022' },
+        streamName: '🎬Movies4u ❄️ 1080p • CNCVerse Bridge',
+        streamTitle:
+          'RRR (2022) Dual Audio [Hindi + Telugu] 1080p WEB-DL\nHubCloud 10Gbps [Download]',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamMatchingRequestedMedia({
+        mediaType: 'movie',
+        videoId: 'tt8178634',
+        mediaItem: { id: 'tt8178634', name: 'RRR', releaseInfo: '2022' },
         streamName: 'Movies4u',
         streamTitle: 'Pushpa.AKA.The.Rise.2022.2160p.WEB-DL.mkv',
       }),
     ).toBe(false);
-
-    // Reject TV show specials & multi-line conflicting titles even when Line 1 echoes "RRR (2022)"
     expect(
       isStreamMatchingRequestedMedia({
         mediaType: 'movie',
-        videoId: 'tt8178634',
-        mediaItem: { id: 'tt8178634', name: 'RRR', releaseInfo: '2022' },
-        streamName: '🎬VegaMoviesProvider ❄️ 1080p • CNCVerse Bridge',
-        streamTitle:
-          'RRR (2022)\nNew Year Celebrations With RRR 2022 Hindi Complete ZEE5 Tv Show 1080p\nHubCloud 10Gbps [Download]',
+        videoId: 'tt1160419',
+        mediaItem: { id: 'tt1160419', name: 'Dune', releaseInfo: '2021' },
+        streamName: 'CNCVerse',
+        streamTitle: 'Dune.Part.Two.2024.1080p.WEB-DL.mkv',
       }),
     ).toBe(false);
-    expect(
-      isStreamMatchingRequestedMedia({
-        mediaType: 'movie',
-        videoId: 'tt8178634',
-        mediaItem: { id: 'tt8178634', name: 'RRR', releaseInfo: '2022' },
-        streamName: '🎬Movies4u ❄️ 1080p • CNCVerse Bridge',
-        streamTitle: 'RRR (2022) Dual Audio [Hindi + Telugu] 1080p WEB-DL\nHubCloud 10Gbps [Download]',
-      }),
-    ).toBe(true);
   });
 
   it('sorts all No Seek (supportsByteRange === false) streams to the very end after all seekable direct & external streams and persists via markStreamNoSeekInCache', async () => {
@@ -1663,150 +1662,11 @@ describe('Strict Stream Media Matching & No-Seek End-of-List Ordering', () => {
     expect(hydrated[1]?.serverStatusBadge).toBe('No Seek · 200');
   });
 
-  it('catches blind-echo wrong-movie streams via runtime fingerprinting & HLS #EXTINF playlists (0 MB Render bandwidth) and prioritizes year-verified releases', async () => {
-    const {
-      extractStreamQualityInfo,
-      filterMismatchedRuntimeHlsStreamsInBrowser,
-      hasExplicitMediaYearOrIdVerification,
-      isStreamDurationMatchingExpectedRuntime,
-      parseExpectedRuntimeSec,
-      parseHlsMediaPlaylistDurationSec,
-      sortStreamsByDecreasingQuality,
-    } = await import('../src/addons/stremioProtocol');
+  it('extracts accurate resolution badges for Auto • HLS vs BluRay REMUX streams', async () => {
+    const { extractStreamQualityInfo } = await import(
+      '../src/addons/stremioProtocol'
+    );
 
-    // 1. Runtime string parsing ("105 min", "1h 45m", "01:45:00")
-    expect(parseExpectedRuntimeSec('105 min')).toBe(6300);
-    expect(parseExpectedRuntimeSec('1h 45m')).toBe(6300);
-    expect(parseExpectedRuntimeSec('01:45:00')).toBe(6300);
-    expect(parseExpectedRuntimeSec('5 min')).toBeNull();
-
-    // 2. Runtime fingerprint tolerance:
-    // For a 105-min (6300s) movie:
-    // - Unverified blind-echo stream at 90m 10s (5410s) -> REJECTED (false)
-    // - Unverified PAL 25fps transfer at 100m 34s (6034s, -4.2% PAL speedup) -> ALLOWED (true)
-    // - Year-verified Extended/Director's Cut (+17%, 7400s) -> ALLOWED (true)
-    // - Fake 2-minute trailer (120s) -> REJECTED (false)
-    expect(
-      isStreamDurationMatchingExpectedRuntime({
-        mediaType: 'movie',
-        expectedRuntimeSec: 6300,
-        actualDurationSec: 5410.24,
-        hasVerifiedReleaseYear: false,
-      }),
-    ).toBe(false);
-    // Even if an addon synthetically injected `hasVerifiedReleaseYear: true`, a 14.1% shorter movie (90m vs 105m) is rejected
-    expect(
-      isStreamDurationMatchingExpectedRuntime({
-        mediaType: 'movie',
-        expectedRuntimeSec: 6300,
-        actualDurationSec: 5410.24,
-        hasVerifiedReleaseYear: true,
-      }),
-    ).toBe(false);
-    expect(
-      isStreamDurationMatchingExpectedRuntime({
-        mediaType: 'movie',
-        expectedRuntimeSec: 6300,
-        actualDurationSec: 6034.19,
-        hasVerifiedReleaseYear: false,
-      }),
-    ).toBe(true);
-    expect(
-      isStreamDurationMatchingExpectedRuntime({
-        mediaType: 'movie',
-        expectedRuntimeSec: 6300,
-        actualDurationSec: 7400,
-        hasVerifiedReleaseYear: true,
-      }),
-    ).toBe(true);
-    expect(
-      isStreamDurationMatchingExpectedRuntime({
-        mediaType: 'movie',
-        expectedRuntimeSec: 6300,
-        actualDurationSec: 120,
-        hasVerifiedReleaseYear: true,
-      }),
-    ).toBe(false);
-
-    // 3. HLS `.m3u8` `#EXTINF` VOD duration parser & browser-direct Master->Variant HLS pre-filter (0 MB on Render)
-    const sampleWrongMovieVariantM3u8 = [
-      '#EXTM3U',
-      '#EXT-X-VERSION:3',
-      '#EXT-X-TARGETDURATION:10',
-      ...Array.from({ length: 541 }, () => '#EXTINF:10.0,\nseg.ts'),
-      '#EXT-X-ENDLIST',
-    ].join('\n');
-    const sampleValidPalVariantM3u8 = [
-      '#EXTM3U',
-      '#EXT-X-VERSION:3',
-      '#EXT-X-TARGETDURATION:10',
-      ...Array.from({ length: 603 }, () => '#EXTINF:10.0,\nseg.ts'),
-      '#EXT-X-ENDLIST',
-    ].join('\n');
-    expect(parseHlsMediaPlaylistDurationSec(sampleWrongMovieVariantM3u8)).toBe(5410);
-    expect(parseHlsMediaPlaylistDurationSec(sampleValidPalVariantM3u8)).toBe(6030);
-
-    const prevWindow = (globalThis as Record<string, unknown>).window;
-    const prevFetch = globalThis.fetch;
-    try {
-      (globalThis as Record<string, unknown>).window = globalThis;
-      globalThis.fetch = (async (input: RequestInfo | URL) => {
-        const u = String(input);
-        if (u.includes('wrong-master.m3u8')) {
-          return new Response(
-            '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2500000\n720/wrong-variant.m3u8\n',
-            { status: 200 },
-          );
-        }
-        if (u.includes('wrong-variant.m3u8')) {
-          return new Response(sampleWrongMovieVariantM3u8, { status: 200 });
-        }
-        if (u.includes('valid-movie.m3u8')) {
-          return new Response(sampleValidPalVariantM3u8, { status: 200 });
-        }
-        return new Response('', { status: 404 });
-      }) as typeof fetch;
-
-      const prefilterRes = await filterMismatchedRuntimeHlsStreamsInBrowser(
-        [
-          {
-            id: 'blind-echo-wrong',
-            addonId: 'cnc',
-            addonName: 'CNCVerse · English & 4K',
-            name: 'CineStream Auto',
-            title: ' Echoed Title Only ',
-            kind: 'direct',
-            url: 'https://cdn-hls.example.com/hls/abc/wrong-master.m3u8',
-            isHls: true,
-            hasVerifiedReleaseYear: false,
-          },
-          {
-            id: 'valid-pal-hls',
-            addonId: 'cnc',
-            addonName: 'CNCVerse · English & 4K',
-            name: 'StreamPlay 1080p',
-            title: ' Echoed Title Multi-Dub ',
-            kind: 'direct',
-            url: 'https://cdn-hls.example.com/hls/def/valid-movie.m3u8',
-            isHls: true,
-            hasVerifiedReleaseYear: false,
-          },
-        ],
-        { type: 'movie', runtime: '105 min' },
-      );
-
-      expect(prefilterRes.rejectedStreamIds.has('blind-echo-wrong')).toBe(true);
-      expect(prefilterRes.validStreams.map((s) => s.id)).toEqual(['valid-pal-hls']);
-    } finally {
-      globalThis.fetch = prevFetch;
-      if (prevWindow === undefined) {
-        delete (globalThis as Record<string, unknown>).window;
-      } else {
-        (globalThis as Record<string, unknown>).window = prevWindow;
-      }
-    }
-
-    // 4. False "HD Remux" badge prevention on "Auto • HLS" & Year-Verified Priority within the same quality tier
     const autoHlsInfo = extractStreamQualityInfo(
       '🎬CineStream 😮💨 Auto • CNCVerse Bridge',
       'Movie Title Auto • HLS WEBRip',
@@ -1820,61 +1680,6 @@ describe('Strict Stream Media Matching & No-Seek End-of-List Ordering', () => {
     );
     expect(trueRemuxInfo.qualityBadge).toBe('HD Remux');
     expect(trueRemuxInfo.qualityScore).toBe(900);
-
-    expect(
-      hasExplicitMediaYearOrIdVerification({
-        mediaType: 'movie',
-        videoId: 'tt0133093',
-        mediaItem: { id: 'tt0133093', name: 'The Matrix', year: '1999' },
-        combinedText: 'The.Matrix.1999.1080p.BluRay.x264.mp4',
-      }),
-    ).toBe(true);
-    expect(
-      hasExplicitMediaYearOrIdVerification({
-        mediaType: 'movie',
-        videoId: 'tt0133093',
-        mediaItem: { id: 'tt0133093', name: 'The Matrix', year: '1999' },
-        combinedText: 'The Matrix Auto • HLS CineStream Castle',
-      }),
-    ).toBe(false);
-    // Echoed tt... IDs inside bridge metadata/URLs must NOT grant verified-year tolerance without an explicit release year
-    expect(
-      hasExplicitMediaYearOrIdVerification({
-        mediaType: 'movie',
-        videoId: 'tt0069745',
-        mediaItem: { id: 'tt0069745', name: 'Female Vampire', year: '1973' },
-        combinedText: '🍿 Female Vampire\nAuto • HLS\nhttps://cncverse.example/bridge/tt0069745/auto',
-      }),
-    ).toBe(false);
-
-    const rankedTier = sortStreamsByDecreasingQuality([
-      {
-        id: 'yearless-1080p',
-        addonId: 'cnc',
-        addonName: 'CNCVerse · English & 4K',
-        name: 'StreamPlay 1080p',
-        title: 'The Matrix 1080p HLS',
-        kind: 'direct',
-        url: 'https://cdn.example.com/unverified.m3u8',
-        isHls: true,
-        qualityScore: 1080,
-        qualityBadge: '1080p FHD',
-        hasVerifiedReleaseYear: false,
-      },
-      {
-        id: 'verified-1080p',
-        addonId: 'pengu',
-        addonName: 'PenguPlay',
-        name: 'PenguPlay 1080p',
-        title: 'The.Matrix.1999.1080p.BluRay.mp4',
-        kind: 'direct',
-        url: 'https://cdn.example.com/verified.mp4',
-        qualityScore: 1080,
-        qualityBadge: '1080p FHD',
-        hasVerifiedReleaseYear: true,
-      },
-    ]);
-    expect(rankedTier.map((s) => s.id)).toEqual(['verified-1080p', 'yearless-1080p']);
   });
 
   it('clears cached offline/health flags and re-fetches addon streams from scratch on resetStreamAndServerHealthCaches / forceFresh', async () => {
