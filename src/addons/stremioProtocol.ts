@@ -155,12 +155,18 @@ export interface StreamQualityInfo {
  * Extracts resolution quality score, multi-audio priority score, human-readable badges, and file size from Stremio stream metadata.
  * Used to sort streams in strictly decreasing order of quality first, then multi-audio priority within each quality tier.
  */
-export function isDiscordOrPromoSpam(text: string): boolean {
+export function isDiscordOrPromoSpam(text: string, hasPlayableUrl = false): boolean {
   const lower = text.toLowerCase();
+  const hasExplicitTelegramPromo =
+    lower.includes('t.me/') ||
+    lower.includes('telegram.me/') ||
+    lower.includes('via telegram') ||
+    lower.includes('join telegram') ||
+    lower.includes('@telegram') ||
+    (!hasPlayableUrl && lower.includes('telegram'));
   return (
     lower.includes('discord') ||
-    lower.includes('t.me/') ||
-    lower.includes('telegram') ||
+    hasExplicitTelegramPromo ||
     lower.includes('donation needed') ||
     lower.includes('pengu.uk/donate') ||
     lower.includes('#donate') ||
@@ -171,7 +177,12 @@ export function isDiscordOrPromoSpam(text: string): boolean {
     lower.includes('authentication is missing') ||
     lower.includes('/signin.mp4') ||
     lower.includes('configure addon') ||
-    lower.includes('webBLOCKS') ||
+    lower.includes('webblocks') ||
+    lower.includes('paypal.com/') ||
+    lower.includes('premium streams available') ||
+    (!hasPlayableUrl && lower.includes('[free trial]')) ||
+    lower.includes('go premium') ||
+    lower.includes('change audio dub') ||
     /(?:^|[\s[\]()_.-])sample-[a-z0-9]/i.test(text) ||
     /\.(apk|exe|msi|dmg|bat|sh)(\?|$|\|)/i.test(lower)
   );
@@ -206,9 +217,10 @@ export function extractStreamQualityInfo(
   name: string,
   title: string,
   extraDescription = '',
+  hasPlayableUrl = false,
 ): StreamQualityInfo {
   const combined = `${name} ${title} ${extraDescription}`;
-  const isPromo = isDiscordOrPromoSpam(combined);
+  const isPromo = isDiscordOrPromoSpam(combined, hasPlayableUrl);
 
   let qualityScore = 0;
   let qualityBadge = 'HD';
@@ -339,13 +351,166 @@ export function isNoSeekStream(
   >,
 ): boolean {
   if (stream.supportsByteRange === false) return true;
-  if (/no\s*seek/i.test(stream.serverStatusBadge || '')) return true;
+  if (/no\s*seek|plays\s*from\s*start/i.test(stream.serverStatusBadge || '')) return true;
   const urlLower = (stream.url || '').toLowerCase();
   const resolvedLower = (stream.resolvedDirectUrl || '').toLowerCase();
   return (
     urlLower.includes('video-downloads.googleusercontent.com') ||
     resolvedLower.includes('video-downloads.googleusercontent.com')
   );
+}
+
+/**
+ * Returns true when a stream URL uses client-IP-bound tokens, ephemeral session cookies,
+ * or dynamic 302 redirectors (`pengu.uk`, `pencarimovie.com`, `workers.dev`, `gdflix`, `hubcloud`, `/play/`, `/resolve/`, `/extract/`)
+ * that MUST be opened directly from the viewer's own mobile/Wi-Fi IP rather than swapped with a datacenter-probed URL.
+ */
+export function isIpBoundStreamUrl(url?: string | null): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    if (
+      host === 'pengu.uk' ||
+      host.endsWith('.pengu.uk') ||
+      host === 'pencarimovie.com' ||
+      host.endsWith('.pencarimovie.com') ||
+      host.endsWith('.workers.dev') ||
+      host.includes('gdflix') ||
+      host.includes('gdlink') ||
+      host.includes('hubcloud') ||
+      host.includes('hubdrive') ||
+      host.includes('gamerxyt') ||
+      host.includes('cryptoinsights') ||
+      host.includes('cryptonewz') ||
+      host.includes('carnewz') ||
+      host.endsWith('.herokuapp.com') ||
+      host.includes('googleusercontent.com')
+    ) {
+      return true;
+    }
+    if (
+      path.includes('/play/') ||
+      path.includes('/direct/') ||
+      path.includes('/resolve/') ||
+      path.includes('/extract/') ||
+      path.includes('/redirect') ||
+      path.includes('/dl.php')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Detects whether the viewer is on a mobile/cellular connection or constrained mobile device
+ * so auto-selection prefers fast zero-buffer 1080p/720p H.264/MP4 & HLS streams over heavy 15 GB+ 4K HEVC/DV files.
+ */
+export function isMobileOrCellularNetwork(overrideHint?: boolean): boolean {
+  if (typeof overrideHint === 'boolean') return overrideHint;
+  if (typeof navigator !== 'undefined') {
+    const conn = (
+      navigator as unknown as {
+        connection?: {
+          type?: string;
+          effectiveType?: string;
+          saveData?: boolean;
+          downlink?: number;
+        };
+      }
+    ).connection;
+    if (conn) {
+      if (conn.saveData === true) return true;
+      if (conn.type === 'cellular') return true;
+      if (
+        conn.effectiveType === 'slow-2g' ||
+        conn.effectiveType === '2g' ||
+        conn.effectiveType === '3g'
+      ) {
+        return true;
+      }
+      if (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink <= 6) {
+        return true;
+      }
+    }
+    const ua = navigator.userAgent || '';
+    if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) {
+      return true;
+    }
+  }
+  if (typeof window !== 'undefined' && typeof window.innerWidth === 'number') {
+    if (window.innerWidth > 0 && window.innerWidth <= 820) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Plain-English quality badge formatter for everyday viewers (keeping internal scores untouched).
+ */
+export function formatUserFriendlyQualityBadge(
+  badge?: string | null,
+  fallbackKind?: string,
+): string {
+  const b = (badge || '').trim();
+  if (!b) return fallbackKind ? fallbackKind.toUpperCase() : 'HD';
+  if (/^4K\s*UHD$/i.test(b)) return '4K Ultra HD';
+  if (/^1440p\s*QHD$/i.test(b)) return '1440p HD';
+  if (/^1080p\s*FHD$/i.test(b)) return '1080p Full HD';
+  if (/^HD\s*Remux$/i.test(b)) return 'Original HD';
+  if (/^480p\s*SD$/i.test(b)) return '480p';
+  return b;
+}
+
+/**
+ * Plain-English server speed/status badge formatter so normal users see "Fast", "Good", "Slow", or "Plays from Start"
+ * instead of raw HTTP status codes or technical millisecond pings.
+ */
+export function formatUserFriendlyServerStatus(
+  badge?: string | null,
+  ttfbMs?: number,
+): string {
+  const b = (badge || '').trim();
+  if (!b && (typeof ttfbMs !== 'number' || ttfbMs <= 0)) return '';
+  if (/no\s*seek|plays\s*from\s*start/i.test(b)) return 'Plays from Start';
+  if (/slow|timeout/i.test(b)) return 'Slow';
+  if (/http\s*only/i.test(b)) return 'Not Compatible';
+  if (/offline|blocked/i.test(b)) return 'Unavailable';
+  const msMatch = b.match(/(\d+)\s*ms/i);
+  const effectiveMs =
+    typeof ttfbMs === 'number' && ttfbMs > 0
+      ? ttfbMs
+      : msMatch
+        ? Number(msMatch[1])
+        : NaN;
+  if (!Number.isNaN(effectiveMs) && effectiveMs > 0) {
+    if (effectiveMs <= 650) return 'Fast';
+    if (effectiveMs <= 1800) return 'Good';
+    return 'Slow';
+  }
+  return b;
+}
+
+/**
+ * Plain-English audio track format label (e.g. "Surround 5.1" or "Stereo" instead of "eac3 · 5.1").
+ */
+export function formatUserFriendlyAudioSpec(
+  codec?: string | null,
+  channels?: string | null,
+): string {
+  const ch = (channels || '').trim();
+  if (/7\.1/i.test(ch)) return 'Surround 7.1';
+  if (/5\.1|6\s*ch/i.test(ch)) return 'Surround 5.1';
+  if (/mono|1\.0|1\s*ch/i.test(ch)) return 'Mono';
+  if (/stereo|2\.0|2\s*ch/i.test(ch)) return 'Stereo';
+  const c = (codec || '').toLowerCase();
+  if (/eac3|ac3|truehd|dts/i.test(c)) return 'Surround Audio';
+  return 'Stereo';
 }
 
 const NUMBER_WORD_TO_DIGIT: Record<string, string> = {
@@ -445,6 +610,50 @@ const GENERIC_SERVER_ONLY_WORDS = new Set([
   'abyssus',
   'desiflix',
   '1clickstream',
+  'pencarimovie',
+  'pencari',
+  'notorrent',
+  'notorrent2',
+  'mvp',
+  'vlc',
+  'iina',
+  'flicx',
+  'original',
+  'free',
+  'trial',
+  'telegram',
+  'usa7',
+  'in1',
+  '4khdhub',
+  'vidzee',
+  'vidcore',
+  'bingr',
+  'spacedom',
+  'anipm',
+  'movieshunt',
+  'onetouchtv',
+  'geomovies',
+  'aniwatchfit',
+  'anikoto',
+  'movy',
+  'way2movies',
+  'livetv',
+  'movie',
+  'movies',
+  'film',
+  'episode',
+  'episodes',
+  'ep',
+  'season',
+  'series',
+  'show',
+  'clip',
+  'nf',
+  'amzn',
+  'dsnp',
+  'atvp',
+  'hulu',
+  'max',
   'webstreamr',
   '111477',
   'vegamovies',
@@ -1616,19 +1825,21 @@ export function isDirectCorsFastPathUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
     const host = parsed.hostname.toLowerCase();
-    // pengu.uk and st.111477.xyz do not send Access-Control-Allow-Origin headers on /stream/ and must use /api/stremio-proxy
-    if (
-      host === 'pengu.uk' ||
-      host.endsWith('.pengu.uk') ||
-      host === 'st.111477.xyz' ||
-      host.endsWith('.111477.xyz')
-    ) {
+    // st.111477.xyz does not send Access-Control-Allow-Origin headers on /stream/ and must use /api/stremio-proxy
+    if (host === 'st.111477.xyz' || host.endsWith('.111477.xyz')) {
       return false;
     }
-    // Public CORS-enabled catalog, metadata, subtitle & stream addons (including CNCVerse Bridge, Abyssus, DesiFlix, PlavioHD, HDHub4u, OpenSubtitles & AIOLists)
-    // resolve directly from the browser with 0 Bytes of Render bandwidth and bypass datacenter IP blocks!
+    // Public CORS-enabled catalog, metadata, subtitle & stream addons (including PenguPlay, PencariMovie, PlavioHD,
+    // 1ClickStream IN1/USA7, NoTorrent, CNCVerse Bridge, Abyssus, DesiFlix, HDHub4u, OpenSubtitles & AIOMetadata)
+    // resolve directly from the viewer's own mobile/Wi-Fi IP with 0 Bytes of Render bandwidth and client-IP-valid tokens!
     if (
       host === 'v3-cinemeta.strem.io' ||
+      host === 'pengu.uk' ||
+      host.endsWith('.pengu.uk') ||
+      host === 'pencarimovie.com' ||
+      host.endsWith('.pencarimovie.com') ||
+      host === 'addon.notorrent2.workers.dev' ||
+      host.endsWith('.notorrent2.workers.dev') ||
       host === 'cncverse.dpdns.org' ||
       host === 'a.abyssus.dpdns.org' ||
       host.endsWith('.dpdns.org') ||
@@ -1796,7 +2007,11 @@ export function stripStreamOnlyProviderCatalogs(
   const isStreamOnlyOverride =
     idLower === 'community.desiflix.serials' ||
     idLower.includes('desiflix') ||
-    urlLower.includes('desitvhub.eu.org');
+    urlLower.includes('desitvhub.eu.org') ||
+    idLower.includes('pencarimovie') ||
+    urlLower.includes('pencarimovie.com') ||
+    idLower.includes('notorrent') ||
+    urlLower.includes('notorrent2.workers.dev');
   if (!isStreamOnlyOverride) {
     return manifest;
   }
@@ -1900,6 +2115,13 @@ export async function fetchStremioManifest(rawInput: string): Promise<{
       resolvedManifestId = `${resolvedManifestId}.${tokenTag}`;
     }
   }
+  const regionTagMatch = activeManifestUrl.match(/\/region=([A-Za-z0-9_-]+)\//i);
+  if (regionTagMatch) {
+    const regionTag = regionTagMatch[1]!.toLowerCase();
+    if (!resolvedManifestId.toLowerCase().endsWith(`.${regionTag}`)) {
+      resolvedManifestId = `${resolvedManifestId}.${regionTag}`;
+    }
+  }
   let resolvedManifestName = data.name;
   if (
     normalizedProfileId.includes('pwoi7q4u220fz') ||
@@ -1921,6 +2143,10 @@ export async function fetchStremioManifest(rawInput: string): Promise<{
     !String(resolvedManifestName || '').toLowerCase().includes('plavio')
   ) {
     resolvedManifestName = 'PlavioHD';
+  } else if (normalizedActiveUrl.includes('1clickstream.vercel.app/region=usa7')) {
+    resolvedManifestName = '1ClickStream · Global';
+  } else if (normalizedActiveUrl.includes('1clickstream.vercel.app/region=in1')) {
+    resolvedManifestName = '1ClickStream · India';
   }
 
   const rawManifest: StremioAddonManifest = {
@@ -2113,6 +2339,9 @@ export function getStreamProviderCategory(
   if (idLower.includes('plavio') || nameLower.includes('plavio')) {
     return 'PlavioHD';
   }
+  if (idLower.includes('pencarimovie') || nameLower.includes('pencarimovie') || nameLower.includes('pencari')) {
+    return 'PencariMovie';
+  }
   if (idLower.includes('abyssus') || nameLower.includes('abyssus')) {
     return 'Abyssus';
   }
@@ -2121,6 +2350,9 @@ export function getStreamProviderCategory(
   }
   if (idLower.includes('1clickstream') || nameLower.includes('1clickstream')) {
     return '1ClickStream';
+  }
+  if (idLower.includes('notorrent') || nameLower.includes('notorrent')) {
+    return 'NoTorrent';
   }
   if (idLower.includes('111477') || nameLower.includes('111477')) {
     return '111477';
@@ -2161,18 +2393,22 @@ export function getStreamProviderGroupRank(
       return 4;
     case 'PlavioHD':
       return 5;
-    case 'Abyssus':
+    case 'PencariMovie':
       return 6;
-    case 'DesiFlix':
+    case 'Abyssus':
       return 7;
-    case '1ClickStream':
+    case 'DesiFlix':
       return 8;
-    case '111477':
+    case '1ClickStream':
       return 9;
-    case 'WebStreamr':
+    case 'NoTorrent':
       return 10;
-    default:
+    case '111477':
       return 11;
+    case 'WebStreamr':
+      return 12;
+    default:
+      return 13;
   }
 }
 
@@ -2374,7 +2610,16 @@ export async function fetchStreamsFromAddons(
               ? raw.title.trim()
               : rawDesc || name;
 
-          const qualityInfo = extractStreamQualityInfo(name, title, extraDesc);
+          const rawUrlStr = typeof raw.url === 'string' ? raw.url : '';
+          const rawExtStr = typeof raw.externalUrl === 'string' ? raw.externalUrl : '';
+          const hasPlayableUrl = Boolean(rawUrlStr.trim() || rawExtStr.trim());
+
+          const qualityInfo = extractStreamQualityInfo(
+            name,
+            title,
+            extraDesc,
+            hasPlayableUrl,
+          );
           if (
             qualityInfo.sizeBytes === 0 &&
             behaviorHints &&
@@ -2388,14 +2633,12 @@ export async function fetchStreamsFromAddons(
                 ? `${gb.toFixed(gb >= 10 ? 1 : 2)} GB`
                 : `${Math.round(behaviorHints.videoSize / (1024 * 1024))} MB`;
           }
-          const rawUrlStr = typeof raw.url === 'string' ? raw.url : '';
-          const rawExtStr = typeof raw.externalUrl === 'string' ? raw.externalUrl : '';
 
           // Completely drop any "Join Discord Server" or promotional spam entries
           if (
             qualityInfo.isPromo ||
-            isDiscordOrPromoSpam(rawUrlStr) ||
-            isDiscordOrPromoSpam(rawExtStr)
+            isDiscordOrPromoSpam(rawUrlStr, true) ||
+            isDiscordOrPromoSpam(rawExtStr, true)
           ) {
             return;
           }
@@ -2928,7 +3171,7 @@ export function markStreamOfflineInCache(streamUrl?: string | null): void {
   if (!streamUrl) return;
   clientServerHealthCache.set(streamUrl, {
     metric: {
-      id: streamUrl,
+      id: `local-fail:${streamUrl}`,
       ok: false,
       unreachable: true,
       isHttps: streamUrl.startsWith('https://'),
@@ -2978,9 +3221,83 @@ export function markStreamNoSeekInCache(
 }
 
 /**
+ * Verifies whether a 302-resolved CDN URL explicitly carries a release filename for a DIFFERENT movie/year/episode
+ * (e.g. `Ray.Gunn.2026.1080p.NF.WEB-DL.mkv` returned by an upstream index mismatch for *It: Chapter Two* `2019`).
+ * Generic CDN filenames (`video.mp4`, `master.m3u8`, `stream-1080p.mp4`, hashes) are NEVER flagged.
+ */
+export function doesResolvedUrlExplicitlyMismatchMedia(
+  resolvedUrl: string | undefined | null,
+  mediaType: string,
+  videoId: string,
+  mediaItem?: Pick<StremioMediaItem, 'id' | 'imdbId' | 'name' | 'year' | 'releaseInfo'>,
+): boolean {
+  if (!resolvedUrl || !mediaItem?.name) return false;
+  try {
+    const parsed = new URL(resolvedUrl);
+    const disp =
+      parsed.searchParams.get('filename') ||
+      parsed.searchParams.get('file') ||
+      parsed.searchParams.get('response-content-disposition') ||
+      '';
+    let rawSegment = disp;
+    if (!rawSegment) {
+      const lastPathSeg = parsed.pathname.split('/').filter(Boolean).pop() || '';
+      try {
+        rawSegment = decodeURIComponent(lastPathSeg);
+      } catch {
+        rawSegment = lastPathSeg;
+      }
+    }
+    const decoded = rawSegment
+      .replace(/^(?:attachment|inline)\s*;\s*filename\*?=(?:UTF-8'')?["']?/i, '')
+      .replace(/;\s*filename\*?=.*$/i, '')
+      .replace(/["']+$/g, '')
+      .trim();
+    if (!decoded || decoded.length < 10) return false;
+
+    const spaced = decoded.replace(/[._-]+/g, ' ');
+    const hasMediaReleaseTag =
+      /\b(2160p|1080p|720p|480p|web\s*dl|webdl|webrip|bluray|blu\s*ray|bdrip|hdrip|remux|dvdrip)\b/i.test(
+        spaced,
+      );
+    const hasYearOrEpisode =
+      /\b(19\d{2}|20\d{2})\b/.test(spaced) ||
+      /\bs\d{1,2}\s*e\d{1,3}\b/i.test(spaced);
+    if (!hasMediaReleaseTag || !hasYearOrEpisode) {
+      return false;
+    }
+
+    // Ensure the filename actually carries at least one specific non-generic title word
+    // (so generic CDN filenames like `video-S01E01-1080p.mp4` or `movie-2024-1080p.mp4` are never flagged).
+    const candidateWords = normalizeTitleTokens(spaced).filter(
+      (w) =>
+        w.length >= 3 &&
+        !/^\d+$/.test(w) &&
+        !/^(?:s\d{1,2}e\d{1,3}|ep?\d{1,3}|\d{3,4}p)$/.test(w) &&
+        !TITLE_STOP_WORDS.has(w) &&
+        !GENERIC_SERVER_ONLY_WORDS.has(w),
+    );
+    if (candidateWords.length === 0) {
+      return false;
+    }
+
+    return !isStreamMatchingRequestedMedia({
+      mediaType,
+      videoId,
+      mediaItem,
+      streamName: '',
+      streamTitle: decoded,
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Layer 4 (Client-Side Ping & Resolution Cache):
  * Applies any cached server ping/health metrics synchronously, removes confirmed
- * Offline streams while keeping Slow / Timeout streams intact, and enforces tail placement of `No Seek` streams.
+ * Offline streams while keeping Slow / Timeout streams intact, preserves client-IP-bound URLs,
+ * and enforces tail placement of `No Seek` streams.
  */
 export function applyCachedServerHealth(
   streams: StremioStreamItem[],
@@ -2989,6 +3306,7 @@ export function applyCachedServerHealth(
   const hydrated = streams
     .map((s) => {
       const inherentNoSeek = isNoSeekStream(s);
+      const ipBound = isIpBoundStreamUrl(s.url);
       const normalizedBase: StremioStreamItem = inherentNoSeek
         ? {
             ...s,
@@ -2997,18 +3315,25 @@ export function applyCachedServerHealth(
               s.serverStatusBadge && /no\s*seek/i.test(s.serverStatusBadge)
                 ? s.serverStatusBadge
                 : 'No Seek · 200',
+            ...(ipBound ? { resolvedDirectUrl: s.url } : {}),
           }
-        : s;
+        : ipBound && s.resolvedDirectUrl && s.resolvedDirectUrl !== s.url
+          ? { ...s, resolvedDirectUrl: s.url }
+          : s;
       if (!normalizedBase.url) return normalizedBase;
       const cached =
         clientServerHealthCache.get(normalizedBase.url) ??
-        (normalizedBase.resolvedDirectUrl
+        (!ipBound && normalizedBase.resolvedDirectUrl
           ? clientServerHealthCache.get(normalizedBase.resolvedDirectUrl)
           : undefined);
       if (!cached || cached.expiresAt <= now) {
         return normalizedBase;
       }
       const m = cached.metric;
+      const isLocalConfirmedFail = String(m.id || '').startsWith('local-fail:');
+      if (ipBound && m.unreachable && !isLocalConfirmedFail) {
+        return normalizedBase;
+      }
       const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test((m.statusBadge || '').trim());
       const mergedNoSeek =
         inherentNoSeek ||
@@ -3018,6 +3343,9 @@ export function applyCachedServerHealth(
             m.resolvedUrl.toLowerCase().includes('video-downloads.googleusercontent.com'),
         );
       const rawBadge = m.statusBadge || normalizedBase.serverStatusBadge;
+      const safeResolvedUrl = ipBound
+        ? normalizedBase.url
+        : m.resolvedUrl || normalizedBase.resolvedDirectUrl || normalizedBase.url;
       const updated: StremioStreamItem = {
         ...normalizedBase,
         ttfbMs: m.ttfbMs,
@@ -3033,8 +3361,7 @@ export function applyCachedServerHealth(
         supportsByteRange: mergedNoSeek
           ? false
           : m.supportsByteRange ?? normalizedBase.supportsByteRange,
-        resolvedDirectUrl:
-          m.resolvedUrl || normalizedBase.resolvedDirectUrl || normalizedBase.url,
+        resolvedDirectUrl: safeResolvedUrl,
       };
       return updated;
     })
@@ -3053,9 +3380,16 @@ export function applyCachedServerHealth(
 export async function rankStreamsByResponsiveness(
   streams: StremioStreamItem[],
   explicitToken?: string,
-  options?: { forceFresh?: boolean },
+  options?: {
+    forceFresh?: boolean;
+    mobileNetwork?: boolean;
+    mediaType?: string;
+    videoId?: string;
+    mediaItem?: StremioMediaItem;
+  },
 ): Promise<StremioStreamItem[]> {
   const forceFresh = Boolean(options?.forceFresh);
+  const mobileMode = isMobileOrCellularNetwork(options?.mobileNetwork);
   const sortedBase = applyCachedServerHealth(sortStreamsByDecreasingQuality(streams));
   const allDirect = sortedBase.filter(
     (s) =>
@@ -3068,10 +3402,9 @@ export async function rankStreamsByResponsiveness(
     return sortedBase;
   }
 
-  // Pick up to 8 diverse, high-probability zero-buffer candidates across BOTH 4K and 1080p tiers:
-  // - Up to 4 direct file streams from 4K (preferring PixelDrain/FSL/2Peckle/111477 with known sizeBytes)
-  // - Up to 4 direct file streams from 1080p (fast 1.5–4 GB Dual-Audio files that start in <1s with zero buffering)
-  // - Fill any remaining slots up to 8 from the rest of allDirect
+  // Pick up to 6 diverse, high-probability zero-buffer candidates:
+  // - On mobile/cellular networks: prioritize 1080p/720p H.264/MP4 & HLS streams first (4 slots) + 2 compact 4K slots
+  // - On desktop broadband: balance 3 4K slots + 3 fast 1080p slots
   const selectedIds = new Set<string>();
   const directCandidates: StremioStreamItem[] = [];
   const addCandidate = (item?: StremioStreamItem) => {
@@ -3082,12 +3415,13 @@ export async function rankStreamsByResponsiveness(
   };
 
   const nonHlsDirect = allDirect.filter((s) => !s.isHls);
+  const hlsDirect = allDirect.filter((s) => s.isHls);
   const tier4kFiles = nonHlsDirect.filter((s) => (s.qualityScore ?? 0) >= 2160);
   const tier1080pFiles = nonHlsDirect.filter(
-    (s) => (s.qualityScore ?? 0) >= 1080 && (s.qualityScore ?? 0) < 2160,
+    (s) => (s.qualityScore ?? 0) >= 720 && (s.qualityScore ?? 0) < 2160,
   );
 
-  // Prefer PixelDrain / FSL / BunnyCDN / 111477 servers with distinct mirror names and browser-native H.264 / sweet-spot sizes for instant zero-buffer start
+  // Prefer PencariMovie MP4 / PixelDrain / FSL / BunnyCDN / 111477 / R2 servers with browser-native H.264 & sweet-spot sizes
   const pickDistinctMirrors = (
     list: StremioStreamItem[],
     count: number,
@@ -3099,6 +3433,7 @@ export async function rankStreamsByResponsiveness(
       const metaA = `${a.name} ${a.title} ${urlA}`;
       const metaB = `${b.name} ${b.title} ${urlB}`;
       const hostScore = (urlLower: string, meta: string): number => {
+        if (urlLower.includes('pencarimovie.com')) return 7;
         if (urlLower.includes('pixeldrain.dev') || urlLower.includes('pixeldrain.com')) return 6;
         if (
           urlLower.includes('111477.xyz') ||
@@ -3107,9 +3442,10 @@ export async function rankStreamsByResponsiveness(
           urlLower.includes('fsl-v2')
         )
           return 5;
+        if (urlLower.includes('pengu.uk')) return 4;
         if (/\b(2peckle|arctic)\b/i.test(meta) && !urlLower.includes('.workers.dev')) return 3;
-        if (urlLower.includes('.r2.cloudflarestorage.com')) return 2;
-        if (urlLower.includes('.workers.dev')) return 1;
+        if (urlLower.includes('.r2.cloudflarestorage.com')) return 3;
+        if (urlLower.includes('.workers.dev')) return -2;
         return 0;
       };
       const hDiff = hostScore(urlB, metaB) - hostScore(urlA, metaA);
@@ -3127,8 +3463,8 @@ export async function rankStreamsByResponsiveness(
       const gbA = (a.sizeBytes ?? 0) / (1024 * 1024 * 1024);
       const gbB = (b.sizeBytes ?? 0) / (1024 * 1024 * 1024);
       if (preferCompactSize) {
-        const sweetA = gbA >= 1.0 && gbA <= 4.5 ? 1 : 0;
-        const sweetB = gbB >= 1.0 && gbB <= 4.5 ? 1 : 0;
+        const sweetA = gbA >= 0.35 && gbA <= 4.5 ? 1 : 0;
+        const sweetB = gbB >= 0.35 && gbB <= 4.5 ? 1 : 0;
         if (sweetB !== sweetA) return sweetB - sweetA;
         if (gbA > 0 && gbB > 0) return gbA - gbB;
       } else {
@@ -3158,11 +3494,23 @@ export async function rankStreamsByResponsiveness(
     return picked;
   };
 
-  for (const c of pickDistinctMirrors(tier4kFiles, 3, false)) {
-    addCandidate(c);
-  }
-  for (const c of pickDistinctMirrors(tier1080pFiles, 3, true)) {
-    addCandidate(c);
+  if (mobileMode) {
+    for (const c of pickDistinctMirrors(tier1080pFiles, 4, true)) {
+      addCandidate(c);
+    }
+    for (const c of hlsDirect.slice(0, 1)) {
+      addCandidate(c);
+    }
+    for (const c of pickDistinctMirrors(tier4kFiles, 2, true)) {
+      addCandidate(c);
+    }
+  } else {
+    for (const c of pickDistinctMirrors(tier4kFiles, 3, false)) {
+      addCandidate(c);
+    }
+    for (const c of pickDistinctMirrors(tier1080pFiles, 3, true)) {
+      addCandidate(c);
+    }
   }
   for (const c of allDirect) {
     if (directCandidates.length >= 6) break;
@@ -3210,7 +3558,10 @@ export async function rankStreamsByResponsiveness(
           if (m && typeof m.id === 'string') {
             metricById.set(m.id, m);
             const matchedCandidate = uncachedCandidates.find((c) => c.id === m.id);
-            if (matchedCandidate?.url) {
+            if (
+              matchedCandidate?.url &&
+              !(isIpBoundStreamUrl(matchedCandidate.url) && m.unreachable)
+            ) {
               clientServerHealthCache.set(matchedCandidate.url, {
                 metric: m,
                 expiresAt: Date.now() + 5 * 60 * 1000,
@@ -3225,12 +3576,36 @@ export async function rankStreamsByResponsiveness(
       return sortedBase;
     }
 
-    // Annotate streams with measured TTFB, speed, and reachability, and remove confirmed Offline streams (keeping Slow / Timeout streams)
+    // Annotate streams with measured TTFB, speed, and reachability, drop wrong-movie 302 redirects & confirmed Offline streams,
+    // and NEVER overwrite client-IP-bound URLs with Render's datacenter resolvedUrl!
     const annotated = sortedBase
       .map((s) => {
         const m = metricById.get(s.id);
         if (!m) return { ...s, isTopResponsive: false };
+        if (
+          options?.mediaItem &&
+          options.mediaType &&
+          options.videoId &&
+          doesResolvedUrlExplicitlyMismatchMedia(
+            m.resolvedUrl,
+            options.mediaType,
+            options.videoId,
+            options.mediaItem,
+          )
+        ) {
+          markStreamOfflineInCache(s.url);
+          return {
+            ...s,
+            isTopResponsive: false,
+            unreachable: true,
+            serverStatusBadge: 'Offline',
+          };
+        }
         const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test((m.statusBadge || '').trim());
+        const ipBound = isIpBoundStreamUrl(s.url);
+        if (ipBound && m.unreachable) {
+          return { ...s, isTopResponsive: false, resolvedDirectUrl: s.url };
+        }
         return {
           ...s,
           isTopResponsive: false,
@@ -3240,13 +3615,13 @@ export async function rankStreamsByResponsiveness(
           serverStatusBadge: m.statusBadge,
           unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
           supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
-          resolvedDirectUrl: m.resolvedUrl || s.url,
+          resolvedDirectUrl: ipBound ? s.url : m.resolvedUrl || s.url,
         };
       })
       .filter((s) => !isOfflineStream(s));
 
     // Identify the best healthy server among the benchmarked candidates
-    // Combine responsivenessScore with quality + multi-audio + Layer 3 Native/Fast-Start container bonus
+    // Combine responsivenessScore with quality + multi-audio + mobile/cellular H.264/MP4/HLS optimization
     let bestStreamId: string | null = null;
     let bestCompositeScore = -Infinity;
 
@@ -3259,24 +3634,52 @@ export async function rankStreamsByResponsiveness(
       const m = metricById.get(s.id);
       if (!m || !m.ok || m.unreachable || !m.isHttps) continue;
       if (hasSeekableHealthyCandidate && isNoSeekStream(s)) continue;
-      // Only award quality bonus if the server has genuine zero-buffer throughput (responsivenessScore >= 500)
-      const qualityBonus =
-        m.responsivenessScore >= 500
-          ? Math.min(90, ((s.qualityScore ?? 720) / 2160) * 90)
-          : Math.min(35, ((s.qualityScore ?? 720) / 2160) * 35);
+      const qScore = s.qualityScore ?? 720;
+      const qualityBonus = mobileMode
+        ? qScore >= 720 && qScore <= 1080
+          ? 95
+          : qScore >= 2160
+            ? -80
+            : 25
+        : m.responsivenessScore >= 500
+          ? Math.min(90, (qScore / 2160) * 90)
+          : Math.min(35, (qScore / 2160) * 35);
       const audioBonus = (s.audioScore ?? 0) * 30;
       const combinedMeta = `${s.name} ${s.title} ${s.url || ''}`.toLowerCase();
-      // Layer 3: Reward fast-seek MP4/HLS containers, universal H.264 video codec, and browser-native AAC/Opus audio codecs;
-      // penalize 4K Dolby Vision profiles (`DV`/`DoVi`) that frequently fail HTML5 <video> decode in browsers.
       const nativeContainerBonus =
-        s.isHls || /\b(mp4|m3u8|aac|opus|faststart)\b/i.test(combinedMeta) ? 45 : 0;
-      const h264Bonus = /\b(x264|h\.?264|avc)\b/i.test(combinedMeta) ? 55 : 0;
+        s.isHls || /\b(mp4|m3u8|aac|opus|faststart)\b/i.test(combinedMeta)
+          ? mobileMode
+            ? 110
+            : 55
+          : 0;
+      const h264Bonus = /\b(x264|h\.?264|avc)\b/i.test(combinedMeta)
+        ? mobileMode
+          ? 95
+          : 55
+        : 0;
       const directCdnBonus =
-        /\b(pixeldrain|fsldownload|fsl(?:-v2)?|b-cdn\.net|111477\.xyz)\b/i.test(combinedMeta)
+        /\b(pencarimovie|pixeldrain|fsldownload|fsl(?:-v2)?|b-cdn\.net|111477\.xyz|pengu\.uk)\b/i.test(
+          combinedMeta,
+        )
           ? 45
           : 0;
       const gbSize = (s.sizeBytes ?? 0) / (1024 * 1024 * 1024);
-      const bloatPenalty = gbSize > 30 ? -160 : 0;
+      const bloatPenalty = mobileMode
+        ? gbSize > 5.0
+          ? -260
+          : gbSize > 0 && gbSize <= 3.8
+            ? 65
+            : 0
+        : gbSize > 30
+          ? -160
+          : 0;
+      const hevcMobilePenalty =
+        mobileMode && /\b(hevc|x265|h\.?265|10bit|remux)\b/i.test(combinedMeta)
+          ? -110
+          : 0;
+      const workersProxyPenalty = (s.url || '').toLowerCase().includes('.workers.dev')
+        ? -180
+        : 0;
       const dvPenalty = /\b(dv|dolby\s*vision|dovi)\b/i.test(combinedMeta) ? -220 : 0;
       const composite =
         m.responsivenessScore +
@@ -3286,6 +3689,8 @@ export async function rankStreamsByResponsiveness(
         h264Bonus +
         directCdnBonus +
         bloatPenalty +
+        hevcMobilePenalty +
+        workersProxyPenalty +
         dvPenalty;
       if (composite > bestCompositeScore) {
         bestCompositeScore = composite;
@@ -3311,9 +3716,9 @@ export async function rankStreamsByResponsiveness(
       s.id === bestStreamId ? { ...s, isTopResponsive: true } : s,
     );
 
-    // Layer 2 & 3: Immediately preconnect browser TLS to the winning CDN origin AND pre-warm /api/media-probe!
+    // Layer 2 & 3: Immediately preconnect browser TLS to the winning CDN origin AND pre-warm /api/media-probe (for non-IP-bound URLs)!
     warmBrowserCdnConnection(topWinner.resolvedDirectUrl || topWinner.url);
-    if (topWinner.url) {
+    if (topWinner.url && !isIpBoundStreamUrl(topWinner.url)) {
       probeMediaStream(topWinner.url, authToken ?? undefined).catch(() => {});
     }
 
@@ -3344,7 +3749,7 @@ export async function pingStreamBatch(
         !s.isPromo &&
         Boolean(s.url && /^https?:\/\//i.test(s.url)),
     )
-    .slice(0, 18);
+    .slice(0, 8);
 
   if (validCandidates.length === 0) {
     return resultMap;
@@ -3396,7 +3801,10 @@ export async function pingStreamBatch(
       if (m && typeof m.id === 'string') {
         resultMap.set(m.id, m);
         const matchedCandidate = uncachedCandidates.find((c) => c.id === m.id);
-        if (matchedCandidate?.url) {
+        if (
+          matchedCandidate?.url &&
+          !(isIpBoundStreamUrl(matchedCandidate.url) && m.unreachable)
+        ) {
           clientServerHealthCache.set(matchedCandidate.url, {
             metric: m,
             expiresAt: Date.now() + 5 * 60 * 1000,
@@ -3509,10 +3917,13 @@ export async function fetchCommunityAddonsDirectory(): Promise<CommunityAddonDir
 }
 
 export const DEFAULT_PENGUPLAY_MANIFEST_URL =
-  'https://pengu.uk/%7B%22auth_token%22%3A%22jBIrOxA27mMz_WvoR_ZCAMR72uZegRCgWJzw9P0IIUQ%22%7D/manifest.json';
+  'https://pengu.uk/%7B%22auth_token%22%3A%22DOWPTWfql0KJmZHS0e6zrv62J9YhM97xgAcKG17oobY%22%7D/manifest.json';
 
 export const DEFAULT_PLAVIO_MANIFEST_URL =
-  'https://hd.plavio.site/u/57rBC7jiSl9i_RIiqJ7kBg/manifest.json';
+  'https://hd.plavio.site/c/eyJzb3VyY2VzIjpbIk1vdmllQm94IiwiQ2luZXpvIiwiVmlkemVlIiwiVmlkQ29yZSIsIkJpbmdyIiwiTW92aWVzNHUiLCJTcGFjZURvbSIsIkFuaVBtIiwiTW92aWVzSHVudCIsIjRraGRodWIiLCJIREh1YjR1IiwiT25lVG91Y2hUViIsIkdlb01vdmllcyIsIlZpZHJvY2siLCJBbml3YXRjaEZpdCIsIkFuaWtvdG8iLCJNb3Z5IiwiV2F5Mk1vdmllcyIsIkxpdmVUViJdLCJwY2xvdWQiOmZhbHNlLCJxIjpbIjIxNjBwIiwiMTA4MHAiXSwiZHluYW1pY1JhbmdlIjpbIlNEUiIsIkhEUiIsIlVua25vd24iXSwic29ydE1vZGUiOiJxdWFsaXR5IiwidGl0bGVfZm9ybWF0IjoiZGVmYXVsdCJ9/manifest.json';
+
+export const DEFAULT_PENCARIMOVIE_MANIFEST_URL =
+  'https://stream1.pencarimovie.com/eyJ2IjoxLCJjIjowLCJzIjp7ImV4Y2x1ZGVfY2FtIjp0cnVlLCJleGNsdWRlX3BhcnRfdGl0bGUiOnRydWUsImV4Y2x1ZGVfbm9fc2VlayI6dHJ1ZX19/manifest.json';
 
 export const DEFAULT_ABYSSUS_MANIFEST_URL =
   'https://a.abyssus.dpdns.org/manifest.json';
@@ -3523,25 +3934,44 @@ export const DEFAULT_DESIFLIX_MANIFEST_URL =
 export const DEFAULT_ONECLICKSTREAM_MANIFEST_URL =
   'https://1clickstream.vercel.app/region=IN1/manifest.json';
 
+export const DEFAULT_ONECLICKSTREAM_USA7_MANIFEST_URL =
+  'https://1clickstream.vercel.app/region=USA7/manifest.json';
+
+export const DEFAULT_NOTORRENT_MANIFEST_URL =
+  'https://addon.notorrent2.workers.dev/manifest.json';
+
 /**
- * Automatically upgrades any legacy unauthenticated PenguPlay URL (`https://pengu.uk/manifest.json`),
- * `http://manifest.desitvhub.eu.org/...`, or `stremio://` protocol URL stored in localStorage or SQLite DB
- * to its normalized `https://` URL.
+ * Automatically upgrades legacy/expired default addon URLs (PenguPlay, old PlavioHD `/u/` token,
+ * bare PencariMovie URL, `http://manifest.desitvhub.eu.org`, or `stremio://`) to the active phone-verified URLs
+ * while leaving any user's custom private addon tokens untouched.
  */
 export function upgradeLegacyDefaultAddonUrl(manifestUrl: string): string {
   const trimmed = manifestUrl
     .trim()
     .replace(/^stremio:\/\//i, 'https://')
-    .replace(/^http:\/\/manifest\.desitvhub\.eu\.org(?=\/|$)/i, 'https://manifest.desitvhub.eu.org');
-  if (/^https?:\/\/pengu\.uk\/manifest\.json$/i.test(trimmed)) {
+    .replace(
+      /^http:\/\/manifest\.desitvhub\.eu\.org(?=\/|$)/i,
+      'https://manifest.desitvhub.eu.org',
+    );
+  if (
+    /^https?:\/\/pengu\.uk\/manifest\.json$/i.test(trimmed) ||
+    (/^https?:\/\/(?:[^/]+\.)?pengu\.uk\//i.test(trimmed) &&
+      trimmed.includes('jBIrOxA27mMz_WvoR_ZCAMR72uZegRCgWJzw9P0IIUQ'))
+  ) {
     return DEFAULT_PENGUPLAY_MANIFEST_URL;
+  }
+  if (/^https?:\/\/hd\.plavio\.site\/u\/57rBC7jiSl9i_RIiqJ7kBg\/manifest\.json$/i.test(trimmed)) {
+    return DEFAULT_PLAVIO_MANIFEST_URL;
+  }
+  if (/^https?:\/\/stream1?\.pencarimovie\.com\/manifest\.json$/i.test(trimmed)) {
+    return DEFAULT_PENCARIMOVIE_MANIFEST_URL;
   }
   return trimmed;
 }
 
 /**
  * Default live Stremio addon manifest URLs installed automatically on startup.
- * Includes all user-requested default addons + PlavioHD + Abyssus + DesiFlix + 1ClickStream + Cinemeta & OpenSubtitles v3.
+ * Mirrors the exact working Nuvio mobile addon configuration + NoTorrent HTTP fallback + Cinemeta & OpenSubtitles v3.
  */
 export const DEFAULT_BOOTSTRAP_MANIFEST_URLS: string[] = [
   // Streaming Catalogs addon commented out (code preserved):
@@ -3549,12 +3979,14 @@ export const DEFAULT_BOOTSTRAP_MANIFEST_URLS: string[] = [
   'https://cncverse.dpdns.org/u/p_woi7q4u220fz/manifest.json',
   'https://cncverse.dpdns.org/u/p_2tztbugmd1ys/manifest.json',
   'https://cncverse.dpdns.org/u/p_khcby2w1jpgc/manifest.json',
+  DEFAULT_PENCARIMOVIE_MANIFEST_URL,
   DEFAULT_PLAVIO_MANIFEST_URL,
   DEFAULT_ABYSSUS_MANIFEST_URL,
   DEFAULT_DESIFLIX_MANIFEST_URL,
   DEFAULT_ONECLICKSTREAM_MANIFEST_URL,
+  DEFAULT_ONECLICKSTREAM_USA7_MANIFEST_URL,
+  DEFAULT_NOTORRENT_MANIFEST_URL,
   'https://aiometadata.elfhosted.com/stremio/manifest.json',
-  'https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club/manifest.json',
   DEFAULT_PENGUPLAY_MANIFEST_URL,
   'https://st.111477.xyz/config/aHR0cHM6Ly9hLjExMTQ3Ny54eXov/manifest.json',
   'https://hdhub.thevolecitor.qzz.io/eyJ0b3Jib3giOiJ1bnNldCIsInF1YWxpdGllcyI6IjIxNjBwLDEwODBwLDcyMHAiLCJzb3J0IjoiZGVzYyJ9/manifest.json',

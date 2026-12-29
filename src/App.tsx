@@ -40,14 +40,20 @@ import {
   buildStreamingCatalogsManifestUrl,
   CommunityAddonDirectoryEntry,
   DEFAULT_BOOTSTRAP_MANIFEST_URLS,
+  doesResolvedUrlExplicitlyMismatchMedia,
   fetchAddonCatalog,
   fetchCommunityAddonsDirectory,
   fetchMetaFromAddons,
   fetchStreamsFromAddons,
   fetchStremioManifest,
+  formatUserFriendlyQualityBadge,
+  formatUserFriendlyServerStatus,
   getStreamProviderCategory,
   InstalledAddon,
+  isIpBoundStreamUrl,
+  isNoSeekStream,
   isOfflineStream,
+  markStreamOfflineInCache,
   parseStreamingCatalogsConfig,
   pingStreamBatch,
   prefetchStreamsForMedia,
@@ -124,6 +130,82 @@ interface CatalogShelfData {
   loadingMore?: boolean;
   hasMore?: boolean;
   error?: string;
+}
+
+function sanitizeAndDeduplicateStoredAddons(rawList: InstalledAddon[]): InstalledAddon[] {
+  const normalizeKey = (rawUrl: string): string => {
+    try {
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase();
+      const path = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+      const isMulti =
+        host.includes('cncverse.dpdns.org') ||
+        host.includes('1clickstream.vercel.app') ||
+        host.includes('plavio.site') ||
+        path.includes('/u/');
+      return isMulti ? `${host}${path}` : host;
+    } catch {
+      return rawUrl.trim().toLowerCase();
+    }
+  };
+
+  const upgraded = rawList
+    .filter(
+      (a) =>
+        a &&
+        typeof a.manifestUrl === 'string' &&
+        !a.manifestUrl.includes('streamz.local-builtin') &&
+        !a.manifestUrl.includes('stremio-addons.net/manifest.json') &&
+        !a.manifestUrl.includes('torrentio.strem.fun') &&
+        !a.manifestUrl.includes('torrentsdb.com') &&
+        !a.manifestUrl.includes('87d6a6ef6b58-webstreamrmbg.baby-beamup.club') &&
+        a.manifest &&
+        typeof a.manifest.id === 'string' &&
+        !a.manifest.id.toLowerCase().includes('webstreamr') &&
+        a.manifest.id !== 'com.stremio.torrentio.addon' &&
+        a.manifest.id !== 'com.torrentsdb.addon' &&
+        a.manifest.id !== 'pw.ers.netflix-catalog',
+    )
+    .map((a) => {
+      const nextUrl = upgradeLegacyDefaultAddonUrl(a.manifestUrl);
+      const urlLower = nextUrl.toLowerCase();
+      let nextManifest = stripStreamOnlyProviderCatalogs(a.manifest, nextUrl);
+      if (urlLower.includes('1clickstream.vercel.app/region=in1')) {
+        nextManifest = {
+          ...nextManifest,
+          id: nextManifest.id.toLowerCase().endsWith('.in1')
+            ? nextManifest.id
+            : `${nextManifest.id}.in1`,
+          name: '1ClickStream · India',
+        };
+      } else if (urlLower.includes('1clickstream.vercel.app/region=usa7')) {
+        nextManifest = {
+          ...nextManifest,
+          id: nextManifest.id.toLowerCase().endsWith('.usa7')
+            ? nextManifest.id
+            : `${nextManifest.id}.usa7`,
+          name: '1ClickStream · Global',
+        };
+      }
+      return {
+        ...a,
+        manifestUrl: nextUrl,
+        manifest: nextManifest,
+      };
+    });
+
+  const seenKeys = new Set<string>();
+  const seenIds = new Set<string>();
+  const deduped: InstalledAddon[] = [];
+  for (const item of upgraded) {
+    const key = normalizeKey(item.manifestUrl);
+    const idKey = item.manifest.id.toLowerCase();
+    if (seenKeys.has(key) || seenIds.has(idKey)) continue;
+    seenKeys.add(key);
+    seenIds.add(idKey);
+    deduped.push(item);
+  }
+  return deduped;
 }
 
 const ALPHABETICAL_GENRES: string[] = [
@@ -520,30 +602,7 @@ export const App: React.FC = () => {
       const raw = savedV3 || savedV2;
       if (raw) {
         const parsed = JSON.parse(raw) as InstalledAddon[];
-        const cleaned = parsed
-          .filter(
-            (a) =>
-              a &&
-              typeof a.manifestUrl === 'string' &&
-              !a.manifestUrl.includes('streamz.local-builtin') &&
-              !a.manifestUrl.includes('stremio-addons.net/manifest.json') &&
-              !a.manifestUrl.includes('torrentio.strem.fun') &&
-              !a.manifestUrl.includes('torrentsdb.com') &&
-              a.manifest &&
-              typeof a.manifest.id === 'string' &&
-              a.manifest.id !== 'com.stremio.torrentio.addon' &&
-              a.manifest.id !== 'com.torrentsdb.addon' &&
-              // Streaming Catalogs addon disabled/commented out for now:
-              a.manifest.id !== 'pw.ers.netflix-catalog',
-          )
-          .map((a) => {
-            const nextUrl = upgradeLegacyDefaultAddonUrl(a.manifestUrl);
-            return {
-              ...a,
-              manifestUrl: nextUrl,
-              manifest: stripStreamOnlyProviderCatalogs(a.manifest, nextUrl),
-            };
-          });
+        const cleaned = sanitizeAndDeduplicateStoredAddons(parsed);
         if (cleaned.length > 0) {
           return cleaned;
         }
@@ -963,26 +1022,14 @@ export const App: React.FC = () => {
 
       // 3. Load user's isolated Providers (if user has saved providers in DB; otherwise reset to bootstrap defaults for new user)
       if (state.providers && state.providers.length > 0) {
-        const restoredAddons: InstalledAddon[] = state.providers
-          .map((p) => {
-            const nextUrl = upgradeLegacyDefaultAddonUrl(p.manifestUrl);
-            const rawManifest = p.manifest as unknown as InstalledAddon['manifest'];
-            return {
-              manifestUrl: nextUrl,
-              enabled: p.enabled,
-              manifest: stripStreamOnlyProviderCatalogs(rawManifest, nextUrl),
-              lastCheckedIso: p.lastCheckedIso,
-            };
-          })
-          // Streaming Catalogs & raw P2P Torrentio / TorrentsDB addons excluded:
-          .filter(
-            (a) =>
-              a.manifest.id !== 'pw.ers.netflix-catalog' &&
-              a.manifest.id !== 'com.stremio.torrentio.addon' &&
-              a.manifest.id !== 'com.torrentsdb.addon' &&
-              !a.manifestUrl.includes('torrentio.strem.fun') &&
-              !a.manifestUrl.includes('torrentsdb.com'),
-          );
+        const restoredAddons = sanitizeAndDeduplicateStoredAddons(
+          state.providers.map((p) => ({
+            manifestUrl: p.manifestUrl,
+            enabled: p.enabled,
+            manifest: p.manifest as unknown as InstalledAddon['manifest'],
+            lastCheckedIso: p.lastCheckedIso,
+          })),
+        );
         setAddons(restoredAddons);
         /* Streaming Catalogs config restore commented out (code preserved):
         const scAddon = restoredAddons.find(
@@ -1158,10 +1205,13 @@ export const App: React.FC = () => {
       const defaultPath = parsedDefault.path;
       const isMultiProfileHost =
         defaultHost.includes('cncverse.dpdns.org') ||
+        defaultHost.includes('1clickstream.vercel.app') ||
         defaultHost.includes('plavio.site') ||
         defaultPath.includes('/u/');
       return !addons.some((existing) => {
-        const parsedExisting = normalizeManifestKey(existing.manifestUrl);
+        const parsedExisting = normalizeManifestKey(
+          upgradeLegacyDefaultAddonUrl(existing.manifestUrl),
+        );
         if (!parsedExisting) return false;
         if (isMultiProfileHost) {
           return parsedExisting.host === defaultHost && parsedExisting.path === defaultPath;
@@ -1199,17 +1249,20 @@ export const App: React.FC = () => {
           const isMultiProfile = Boolean(
             nextKey &&
               (nextKey.host.includes('cncverse.dpdns.org') ||
+                nextKey.host.includes('1clickstream.vercel.app') ||
                 nextKey.host.includes('plavio.site') ||
                 nextKey.path.includes('/u/')),
           );
           const alreadyPresent = merged.some((existing) => {
-            const existingKey = normalizeManifestKey(existing.manifestUrl);
+            const existingKey = normalizeManifestKey(
+              upgradeLegacyDefaultAddonUrl(existing.manifestUrl),
+            );
             if (isMultiProfile && nextKey && existingKey) {
               return existingKey.host === nextKey.host && existingKey.path === nextKey.path;
             }
             return (
               existing.manifest.id === next.manifest.id ||
-              existing.manifestUrl === next.manifestUrl
+              upgradeLegacyDefaultAddonUrl(existing.manifestUrl) === next.manifestUrl
             );
           });
           if (!alreadyPresent) {
@@ -1236,13 +1289,15 @@ export const App: React.FC = () => {
     };
   }, [addons.length, authToken, currentUser]);
 
-  // Load all catalogs from enabled addons (excluding stream-only providers like DesiFlix from homepage shelves)
+  // Load all catalogs from enabled addons (excluding stream-only providers like DesiFlix, PencariMovie & NoTorrent from homepage shelves)
   const loadAllAddonCatalogs = useCallback(async () => {
     const enabledCatalogAddons = addons.filter(
       (a) =>
         a.enabled &&
         a.manifest.id !== 'community.desiflix.serials' &&
         !a.manifestUrl.includes('desitvhub.eu.org') &&
+        !a.manifestUrl.includes('pencarimovie.com') &&
+        !a.manifestUrl.includes('notorrent2.workers.dev') &&
         addonSupportsResource(a.manifest, 'catalog') &&
         Array.isArray(a.manifest.catalogs) &&
         a.manifest.catalogs.length > 0,
@@ -1517,7 +1572,9 @@ export const App: React.FC = () => {
           !addon.enabled ||
           addon.manifest.id === 'com.linvo.cinemeta' ||
           addon.manifest.id === 'community.desiflix.serials' ||
-          addon.manifestUrl.includes('desitvhub.eu.org')
+          addon.manifestUrl.includes('desitvhub.eu.org') ||
+          addon.manifestUrl.includes('pencarimovie.com') ||
+          addon.manifestUrl.includes('notorrent2.workers.dev')
         ) {
           continue;
         }
@@ -1589,21 +1646,24 @@ export const App: React.FC = () => {
       ): StremioStreamItem[] => {
         const cleanIncoming = incomingList.filter((s) => s.kind !== 'youtube');
         if (prevList.length === 0) return applyCachedServerHealth(cleanIncoming);
-        const measuredById = new Map<string, StremioStreamItem>();
+        const measuredByKey = new Map<string, StremioStreamItem>();
         for (const p of prevList) {
+          const lookupKey = p.url || p.id;
           if (
-            p.serverStatusBadge ||
-            p.isTopResponsive ||
-            p.ttfbMs !== undefined ||
-            p.supportsByteRange === false
+            lookupKey &&
+            (p.serverStatusBadge ||
+              p.isTopResponsive ||
+              p.ttfbMs !== undefined ||
+              p.supportsByteRange === false)
           ) {
-            measuredById.set(p.id, p);
+            measuredByKey.set(lookupKey, p);
           }
         }
-        if (measuredById.size === 0) return applyCachedServerHealth(cleanIncoming);
+        if (measuredByKey.size === 0) return applyCachedServerHealth(cleanIncoming);
         const merged = cleanIncoming
           .map((itemStream) => {
-            const measured = measuredById.get(itemStream.id);
+            const lookupKey = itemStream.url || itemStream.id;
+            const measured = lookupKey ? measuredByKey.get(lookupKey) : undefined;
             if (!measured) return itemStream;
             const forceNoSeek =
               measured.supportsByteRange === false || itemStream.supportsByteRange === false;
@@ -1644,7 +1704,12 @@ export const App: React.FC = () => {
         if (!firstWaveBenchmarked && initialWave.some((s) => s.kind === 'direct')) {
           firstWaveBenchmarked = true;
           setDossierBenchmarkingServers(true);
-          rankStreamsByResponsiveness(initialWave, undefined, { forceFresh })
+          rankStreamsByResponsiveness(initialWave, undefined, {
+            forceFresh,
+            mediaType: mediaContext.type,
+            videoId: videoIdToFetch,
+            mediaItem: mediaContext,
+          })
             .then((rankedWave) => {
               setDossierStreams((prev) =>
                 prev.length > 0
@@ -1672,7 +1737,12 @@ export const App: React.FC = () => {
 
       if (finalSorted.length > 0) {
         setDossierBenchmarkingServers(true);
-        rankStreamsByResponsiveness(finalSorted, undefined, { forceFresh })
+        rankStreamsByResponsiveness(finalSorted, undefined, {
+          forceFresh,
+          mediaType: mediaContext.type,
+          videoId: videoIdToFetch,
+          mediaItem: mediaContext,
+        })
           .then(async (ranked) => {
             setDossierStreams((prev) =>
               prev.length > 0 ? mergeIncomingWithMeasured(prev, ranked) : ranked,
@@ -1686,57 +1756,58 @@ export const App: React.FC = () => {
                   Boolean(s.url) &&
                   (forceFresh || !s.serverStatusBadge),
               )
-              .slice(0, 18);
+              .slice(0, 8);
             let finalVerified = ranked;
             if (topUnpinged.length > 0) {
               const metricsMap = await pingStreamBatch(topUnpinged, undefined, {
                 forceFresh,
               });
               if (metricsMap.size > 0) {
+                const applyMetricToRow = (s: StremioStreamItem): StremioStreamItem => {
+                  const m = metricsMap.get(s.id);
+                  if (!m) return s;
+                  if (
+                    doesResolvedUrlExplicitlyMismatchMedia(
+                      m.resolvedUrl,
+                      mediaContext.type,
+                      videoIdToFetch,
+                      mediaContext,
+                    )
+                  ) {
+                    markStreamOfflineInCache(s.url);
+                    return {
+                      ...s,
+                      unreachable: true,
+                      serverStatusBadge: 'Offline',
+                    };
+                  }
+                  const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
+                    (m.statusBadge || '').trim(),
+                  );
+                  const ipBound = isIpBoundStreamUrl(s.url);
+                  if (ipBound && m.unreachable) {
+                    return { ...s, resolvedDirectUrl: s.url };
+                  }
+                  return {
+                    ...s,
+                    ttfbMs: m.ttfbMs,
+                    speedMbps: m.speedMbps || s.speedMbps,
+                    responsivenessScore: m.responsivenessScore || s.responsivenessScore,
+                    serverStatusBadge: m.statusBadge,
+                    unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
+                    supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
+                    resolvedDirectUrl: ipBound
+                      ? s.url
+                      : m.resolvedUrl || s.resolvedDirectUrl || s.url,
+                  };
+                };
                 finalVerified = sortStreamsByDecreasingQuality(
-                  ranked
-                    .map((s) => {
-                      const m = metricsMap.get(s.id);
-                      if (!m) return s;
-                      const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
-                        (m.statusBadge || '').trim(),
-                      );
-                      return {
-                        ...s,
-                        ttfbMs: m.ttfbMs,
-                        speedMbps: m.speedMbps || s.speedMbps,
-                        responsivenessScore: m.responsivenessScore || s.responsivenessScore,
-                        serverStatusBadge: m.statusBadge,
-                        unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
-                        supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
-                        resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
-                      };
-                    })
-                    .filter((s) => !isOfflineStream(s)),
+                  ranked.map(applyMetricToRow).filter((s) => !isOfflineStream(s)),
                 );
                 setDossierStreams((prev) =>
                   prev.length > 0
                     ? sortStreamsByDecreasingQuality(
-                        prev
-                          .map((s) => {
-                            const m = metricsMap.get(s.id);
-                            if (!m) return s;
-                            const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
-                              (m.statusBadge || '').trim(),
-                            );
-                            return {
-                              ...s,
-                              ttfbMs: m.ttfbMs,
-                              speedMbps: m.speedMbps || s.speedMbps,
-                              responsivenessScore:
-                                m.responsivenessScore || s.responsivenessScore,
-                              serverStatusBadge: m.statusBadge,
-                              unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
-                              supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
-                              resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
-                            };
-                          })
-                          .filter((s) => !isOfflineStream(s)),
+                        prev.map(applyMetricToRow).filter((s) => !isOfflineStream(s)),
                       )
                     : finalVerified,
                 );
@@ -4785,18 +4856,18 @@ export const App: React.FC = () => {
                       await loadAllAddonCatalogs();
                       setAddonInstallStatus({
                         kind: 'success',
-                        message: 'Reloaded live catalogs from all enabled addons.',
+                        message: 'Refreshed movies and series from all enabled sources.',
                       });
                       setUserToastCard({
                         kind: 'success',
-                        text: 'Reloaded live catalogs from all enabled addons.',
+                        text: 'Refreshed movies and series from all enabled sources.',
                       });
                     }}
                     disabled={loadingCatalogs}
-                    title="Reload live catalogs from all enabled addons"
+                    title="Refresh movies and series from all enabled sources"
                   >
                     <RefreshCw size={14} className={loadingCatalogs ? 'spin-icon' : ''} />
-                    <span>{loadingCatalogs ? 'Reloading Catalogs…' : 'Reload Catalogs'}</span>
+                    <span>{loadingCatalogs ? 'Refreshing Library…' : 'Refresh Library'}</span>
                   </button>
                 </div>
                 {/* Configure Streaming Platforms button commented out (code preserved):
@@ -4848,7 +4919,7 @@ export const App: React.FC = () => {
                                 />
                               </label>
                               <label className="addon-edit-field addon-edit-url-field">
-                                <span>Manifest URL (Isolated to your account)</span>
+                                <span>Source Link (Saved to your account)</span>
                                 <input
                                   type="text"
                                   className="mono"
@@ -5282,7 +5353,10 @@ export const App: React.FC = () => {
                     )}
                     {dossierStreams[0]?.qualityBadge && (
                       <span className="quality-tier-badge tier-4k">
-                        {dossierStreams[0].qualityBadge}
+                        {formatUserFriendlyQualityBadge(
+                          dossierStreams[0].qualityBadge,
+                          dossierStreams[0].kind,
+                        )}
                       </span>
                     )}
                     {dossierStreams.some((s) => s.audioBadge) && (
@@ -5327,7 +5401,7 @@ export const App: React.FC = () => {
                         const target = dossierItem;
                         const currentStreams = [...dossierStreams];
                         const preRankedBest = currentStreams.find(
-                          (s) => s.isTopResponsive && !s.unreachable,
+                          (s) => s.isTopResponsive && !s.unreachable && !isNoSeekStream(s),
                         );
                         const resumePos = progressMap[target.id]?.positionSec ?? 0;
                         requestScreeningFromDossier(
@@ -5413,7 +5487,7 @@ export const App: React.FC = () => {
                       onClick={() => {
                         void handleResetDossierServerCheck();
                       }}
-                      title="Clear cached server checks and re-fetch & test all servers from scratch"
+                      title="Refresh and re-check all servers from scratch"
                     >
                       <RefreshCw
                         size={15}
@@ -5424,7 +5498,7 @@ export const App: React.FC = () => {
                       <span>
                         {dossierLoadingStreams || dossierBenchmarkingServers
                           ? 'Checking Servers…'
-                          : 'Reset Server Check'}
+                          : 'Refresh Servers'}
                       </span>
                     </button>
 
@@ -5677,9 +5751,9 @@ export const App: React.FC = () => {
                     >
                       <span className="drawer-label" style={{ marginBottom: 0 }}>
                         {dossierLoadingStreams
-                          ? 'Finding best quality streams…'
+                          ? 'Finding best quality servers…'
                           : dossierBenchmarkingServers
-                            ? `Benchmarking Servers in Background (${dossierStreams.length})…`
+                            ? `Checking Best Servers (${dossierStreams.length})…`
                             : `Available Servers (${filteredDossierStreams.length})`}
                       </span>
                       <button
@@ -5689,7 +5763,7 @@ export const App: React.FC = () => {
                         onClick={() => {
                           void handleResetDossierServerCheck();
                         }}
-                        title="Reset server quality check and re-fetch all servers"
+                        title="Refresh server speed check and reload all servers"
                       >
                         <RefreshCw
                           size={12}
@@ -5702,7 +5776,7 @@ export const App: React.FC = () => {
                         />
                         {dossierLoadingStreams || dossierBenchmarkingServers
                           ? 'Checking…'
-                          : 'Reset Server Check'}
+                          : 'Refresh Servers'}
                       </button>
                     </div>
                     {dossierProviderCategories.length > 1 && (
@@ -5792,18 +5866,18 @@ export const App: React.FC = () => {
                               }}
                             >
                               <span className={`quality-tier-badge ${tierClass}`}>
-                                {st.qualityBadge || st.kind.toUpperCase()}
+                                {formatUserFriendlyQualityBadge(st.qualityBadge, st.kind)}
                               </span>
                               {st.audioBadge && (
                                 <span className="multi-audio-badge">
                                   {st.audioBadge}
                                 </span>
                               )}
-                              {st.serverStatusBadge && (
+                              {formatUserFriendlyServerStatus(st.serverStatusBadge, st.ttfbMs) && (
                                 <span
                                   className={`server-ping-badge mono ${st.unreachable ? 'offline' : 'online'}`}
                                 >
-                                  {st.serverStatusBadge}
+                                  {formatUserFriendlyServerStatus(st.serverStatusBadge, st.ttfbMs)}
                                 </span>
                               )}
                               <strong>{st.name}</strong>
@@ -6091,7 +6165,7 @@ export const App: React.FC = () => {
                   disabled={joinPartyBusy || joinPartyCodeInput.length !== 6}
                 >
                   <Users size={16} />
-                  <span>{joinPartyBusy ? 'Joining Room…' : 'Join Screening'}</span>
+                  <span>{joinPartyBusy ? 'Joining Room…' : 'Join Watch Party'}</span>
                 </button>
                 {activePartySession && (
                   <button

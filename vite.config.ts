@@ -466,13 +466,20 @@ const LANGUAGE_NAMES: Record<string, string> = {
 
 const resolvedUrlCache = new Map<
   string,
-  { url: string; unreachable: boolean; supportsByteRange: boolean; expiresAt: number }
+  {
+    url: string;
+    unreachable: boolean;
+    supportsByteRange: boolean;
+    reachedTarget: boolean;
+    expiresAt: number;
+  }
 >();
 
 export interface UnwrappedStreamTarget {
   url: string;
   unreachable: boolean;
   supportsByteRange: boolean;
+  reachedTarget: boolean;
 }
 
 /**
@@ -495,11 +502,13 @@ export async function unwrapMediaStreamUrlWithStatus(
       url: cached.url,
       unreachable: cached.unreachable,
       supportsByteRange: cached.supportsByteRange,
+      reachedTarget: cached.reachedTarget,
     };
   }
 
   let current = initialUrl;
   let reachedReachableTarget = false;
+  let verifiedFinalTarget = false;
   let unreachable = false;
   let supportsByteRange = true;
   for (let hop = 0; hop < 5; hop++) {
@@ -584,6 +593,7 @@ export async function unwrapMediaStreamUrlWithStatus(
           parsedNext.searchParams.has('X-Amz-Signature') ||
           parsedNext.hostname.endsWith('.r2.cloudflarestorage.com')
         ) {
+          verifiedFinalTarget = true;
           break;
         }
         continue;
@@ -597,15 +607,16 @@ export async function unwrapMediaStreamUrlWithStatus(
           unreachable = true;
         } else {
           reachedReachableTarget = true;
+          verifiedFinalTarget = true;
           unreachable = false;
           supportsByteRange =
             isM3u8Target || resp.status === 206 || Boolean(contentRange);
         }
-      } else if (
-        resp.status >= 400 &&
-        resp.status !== 405 &&
-        resp.status !== 416
-      ) {
+      } else if (resp.status === 405 || resp.status === 416) {
+        reachedReachableTarget = true;
+        verifiedFinalTarget = true;
+        unreachable = false;
+      } else if (resp.status >= 400) {
         unreachable = true;
       }
       break;
@@ -631,10 +642,16 @@ export async function unwrapMediaStreamUrlWithStatus(
       url: current,
       unreachable,
       supportsByteRange,
+      reachedTarget: verifiedFinalTarget,
       expiresAt: Date.now() + 5 * 60 * 1000,
     });
   }
-  return { url: current, unreachable, supportsByteRange };
+  return {
+    url: current,
+    unreachable,
+    supportsByteRange,
+    reachedTarget: verifiedFinalTarget,
+  };
 }
 
 export async function unwrapMediaStreamUrl(initialUrl: string): Promise<string> {
@@ -2261,6 +2278,22 @@ export function registerStreamzApiMiddlewares(
             // For non-HLS direct files in pingOnly mode, reuse the unwrap result immediately without a 2nd TCP/TLS round-trip.
             const isLikelyHls = /\.m3u8(\?|$)|\/hls\/|\/playlist\//i.test(resolvedUrl);
             if (isPingOnly && !isLikelyHls) {
+              if (!unwrapped.reachedTarget) {
+                const slowPingRes = {
+                  id,
+                  ok: false,
+                  unreachable: false,
+                  isHttps,
+                  supportsByteRange: unwrapped.supportsByteRange,
+                  resolvedUrl,
+                  ttfbMs: unwrapMs,
+                  speedMbps: 0,
+                  responsivenessScore: -250,
+                  statusBadge: 'Slow / Timeout',
+                };
+                globalCache.setSync(cacheKey, slowPingRes, 120);
+                return slowPingRes;
+              }
               const rangeOk = unwrapped.supportsByteRange !== false;
               const latencyScore = Math.round(900 - Math.min(850, unwrapMs * 0.22));
               const httpsBonus = isHttps ? 200 : -350;

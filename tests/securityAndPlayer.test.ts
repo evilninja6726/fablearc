@@ -129,13 +129,11 @@ describe('Default Addons & Decreasing Stream Quality Sorting', () => {
       'https://aiometadata.elfhosted.com/stremio/manifest.json',
     );
     expect(DEFAULT_BOOTSTRAP_MANIFEST_URLS).toContain(
-      'https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club/manifest.json',
+      'https://addon.notorrent2.workers.dev/manifest.json',
     );
     expect(DEFAULT_BOOTSTRAP_MANIFEST_URLS).toContain(DEFAULT_PENGUPLAY_MANIFEST_URL);
     expect(DEFAULT_BOOTSTRAP_MANIFEST_URLS).toContain(DEFAULT_PLAVIO_MANIFEST_URL);
-    expect(DEFAULT_PLAVIO_MANIFEST_URL).toBe(
-      'https://hd.plavio.site/u/57rBC7jiSl9i_RIiqJ7kBg/manifest.json',
-    );
+    expect(DEFAULT_PLAVIO_MANIFEST_URL).toContain('https://hd.plavio.site/c/');
     expect(isDirectCorsFastPathUrl(DEFAULT_PLAVIO_MANIFEST_URL)).toBe(true);
     expect(
       getStreamProviderCategory({
@@ -1783,5 +1781,284 @@ describe('Strict Stream Media Matching & No-Seek End-of-List Ordering', () => {
     } finally {
       globalThis.fetch = prevFetch;
     }
+  });
+
+  it('supports Nuvio mobile addons (PencariMovie Telegram MP4s, PlavioHD /c/ upgrade, 1ClickStream IN1+USA7, NoTorrent), client-IP token preservation, 302 wrong-movie rejection, and plain-English UI badges', async () => {
+    const {
+      DEFAULT_BOOTSTRAP_MANIFEST_URLS,
+      DEFAULT_NOTORRENT_MANIFEST_URL,
+      DEFAULT_ONECLICKSTREAM_MANIFEST_URL,
+      DEFAULT_ONECLICKSTREAM_USA7_MANIFEST_URL,
+      DEFAULT_PENCARIMOVIE_MANIFEST_URL,
+      DEFAULT_PENGUPLAY_MANIFEST_URL,
+      DEFAULT_PLAVIO_MANIFEST_URL,
+      doesResolvedUrlExplicitlyMismatchMedia,
+      extractStreamQualityInfo,
+      formatUserFriendlyAudioSpec,
+      formatUserFriendlyQualityBadge,
+      formatUserFriendlyServerStatus,
+      isDirectCorsFastPathUrl,
+      isDiscordOrPromoSpam,
+      isIpBoundStreamUrl,
+      isNoSeekStream,
+      rankStreamsByResponsiveness,
+      stripStreamOnlyProviderCatalogs,
+      upgradeLegacyDefaultAddonUrl,
+    } = await import('../src/addons/stremioProtocol');
+
+    // 1. Nuvio phone addons present & legacy broken URLs auto-upgrade cleanly
+    expect(DEFAULT_BOOTSTRAP_MANIFEST_URLS).toContain(DEFAULT_PENCARIMOVIE_MANIFEST_URL);
+    expect(DEFAULT_BOOTSTRAP_MANIFEST_URLS).toContain(DEFAULT_PLAVIO_MANIFEST_URL);
+    expect(DEFAULT_BOOTSTRAP_MANIFEST_URLS).toContain(DEFAULT_ONECLICKSTREAM_MANIFEST_URL);
+    expect(DEFAULT_BOOTSTRAP_MANIFEST_URLS).toContain(DEFAULT_ONECLICKSTREAM_USA7_MANIFEST_URL);
+    expect(DEFAULT_BOOTSTRAP_MANIFEST_URLS).toContain(DEFAULT_NOTORRENT_MANIFEST_URL);
+    expect(
+      upgradeLegacyDefaultAddonUrl(
+        'https://hd.plavio.site/u/57rBC7jiSl9i_RIiqJ7kBg/manifest.json',
+      ),
+    ).toBe(DEFAULT_PLAVIO_MANIFEST_URL);
+    expect(
+      upgradeLegacyDefaultAddonUrl(
+        'https://pengu.uk/%7B%22auth_token%22%3A%22jBIrOxA27mMz_WvoR_ZCAMR72uZegRCgWJzw9P0IIUQ%22%7D/manifest.json',
+      ),
+    ).toBe(DEFAULT_PENGUPLAY_MANIFEST_URL);
+    // Custom private user PenguPlay tokens are never clobbered
+    expect(
+      upgradeLegacyDefaultAddonUrl(
+        'https://pengu.uk/%7B%22auth_token%22%3A%22alice_private_token_999%22%7D/manifest.json',
+      ),
+    ).toContain('alice_private_token_999');
+
+    // 2. PencariMovie direct MP4 streams with "• ⚡ Telegram • BluRay • H.264" are NOT dropped as promo spam,
+    // while non-playable Telegram promo cards and "[Free Trial]" ads ARE blocked
+    expect(
+      extractStreamQualityInfo(
+        'PencariMovie 1080p',
+        'It Chapter Two (2019) • 1080p • ⚡ Telegram • BluRay • H.264 • 2.15 GB',
+        '',
+        true,
+      ).isPromo,
+    ).toBe(false);
+    expect(isDiscordOrPromoSpam('Join our Telegram channel for updates', false)).toBe(true);
+    expect(isDiscordOrPromoSpam('[Free Trial] Go Premium to watch 4K', true)).toBe(true);
+    expect(
+      isDiscordOrPromoSpam('https://www.paypal.com/ncp/payment/283WL2A4WG9AC', true),
+    ).toBe(true);
+    expect(
+      isDiscordOrPromoSpam('Original Audio [FREE TRIAL]\nDirect Stream - Notorrent', true),
+    ).toBe(false);
+
+    // 3. Direct browser CORS fast-path enabled for PenguPlay, PencariMovie, PlavioHD, 1ClickStream & NoTorrent (0 Render bytes + client-IP tokens)
+    expect(
+      isDirectCorsFastPathUrl(
+        `${DEFAULT_PENGUPLAY_MANIFEST_URL.replace('/manifest.json', '')}/stream/movie/tt7349950.json`,
+      ),
+    ).toBe(true);
+    expect(
+      isDirectCorsFastPathUrl(
+        `${DEFAULT_PENCARIMOVIE_MANIFEST_URL.replace('/manifest.json', '')}/stream/movie/tt7349950.json`,
+      ),
+    ).toBe(true);
+    expect(
+      isDirectCorsFastPathUrl(
+        'https://addon.notorrent2.workers.dev/stream/movie/tt7349950.json',
+      ),
+    ).toBe(true);
+
+    // 4. Stream-only providers (PencariMovie, NoTorrent, DesiFlix) strip catalogs so homepage & search have 0 duplicate cards
+    const strippedPencari = stripStreamOnlyProviderCatalogs(
+      {
+        id: 'com.pencarimovie.stremio',
+        version: '1.0.0',
+        name: 'PencariMovie',
+        description: 'Direct MP4',
+        resources: ['catalog', 'meta', 'stream'],
+        types: ['movie', 'series'],
+        catalogs: [{ id: 'top', type: 'movie', name: 'Pencari Top' }],
+      },
+      DEFAULT_PENCARIMOVIE_MANIFEST_URL,
+    );
+    expect(strippedPencari.catalogs).toEqual([]);
+    expect(strippedPencari.resources).toEqual(['stream']);
+
+    // 5. Client-IP-bound URLs preserve original stream.url instead of Render US datacenter resolvedUrl,
+    // 302 wrong-movie filenames (`Ray.Gunn.2026...mkv` for It Chapter Two 2019) are rejected,
+    // and mobileNetwork mode selects fast 1080p H.264 MP4 over bloated 18 GB 4K HEVC MKV!
+    expect(isIpBoundStreamUrl('https://pengu.uk/play/abc123/tt7349950')).toBe(true);
+    expect(isIpBoundStreamUrl('https://stream1.pencarimovie.com/direct/tt7349950.mp4')).toBe(true);
+    const itChapterTwo = {
+      id: 'tt7349950',
+      imdbId: 'tt7349950',
+      type: 'movie',
+      name: 'It Chapter Two',
+      year: '2019',
+      genres: ['Horror'],
+      cast: [],
+      director: [],
+      writer: [],
+      trailers: [],
+      videos: [],
+    };
+    expect(
+      doesResolvedUrlExplicitlyMismatchMedia(
+        'https://cdn.hubcloud.example/files/Ray.Gunn.2026.1080p.NF.WEB-DL.Multi.mkv',
+        'movie',
+        'tt7349950',
+        itChapterTwo,
+      ),
+    ).toBe(true);
+    expect(
+      doesResolvedUrlExplicitlyMismatchMedia(
+        'https://cdn.hubcloud.example/files/Ray_Gunn_2026_1080p_WEB-DL.mkv',
+        'movie',
+        'tt7349950',
+        itChapterTwo,
+      ),
+    ).toBe(true);
+    expect(
+      doesResolvedUrlExplicitlyMismatchMedia(
+        'https://cdn.example.com/streams/video-S01E01-1080p.mp4',
+        'series',
+        'tt6156584:1:1',
+        { id: 'tt6156584', name: 'Snowpiercer', year: '2020' },
+      ),
+    ).toBe(false);
+    expect(
+      doesResolvedUrlExplicitlyMismatchMedia(
+        'https://cdn.example.com/streams/movie-2024-1080p.mp4',
+        'movie',
+        'tt7349950',
+        itChapterTwo,
+      ),
+    ).toBe(false);
+    expect(
+      doesResolvedUrlExplicitlyMismatchMedia(
+        'https://cdn.example.com/streams/video-1080p.mp4',
+        'movie',
+        'tt7349950',
+        itChapterTwo,
+      ),
+    ).toBe(false);
+
+    const prevFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 'heavy-4k-hevc',
+                ok: true,
+                unreachable: false,
+                isHttps: true,
+                supportsByteRange: true,
+                resolvedUrl: 'https://r2.example.com/It.Chapter.Two.2019.2160p.HEVC.10bit.mkv',
+                ttfbMs: 280,
+                speedMbps: 22,
+                responsivenessScore: 690,
+                statusBadge: '280ms',
+              },
+              {
+                id: 'mobile-1080p-mp4',
+                ok: true,
+                unreachable: false,
+                isHttps: true,
+                supportsByteRange: true,
+                resolvedUrl: 'https://us-datacenter-signed.pengu.uk/token-bound-to-render.mp4',
+                ttfbMs: 260,
+                speedMbps: 24,
+                responsivenessScore: 700,
+                statusBadge: '260ms',
+              },
+              {
+                id: 'wrong-movie-redirect',
+                ok: true,
+                unreachable: false,
+                isHttps: true,
+                supportsByteRange: true,
+                resolvedUrl: 'https://cdn.example.com/Ray.Gunn.2026.2160p.WEB-DL.mkv',
+                ttfbMs: 190,
+                speedMbps: 30,
+                responsivenessScore: 800,
+                statusBadge: '190ms',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch;
+
+      const rankedMobile = await rankStreamsByResponsiveness(
+        [
+          {
+            id: 'heavy-4k-hevc',
+            addonId: 'hdhub',
+            addonName: 'HdHub',
+            name: 'HdHub 4K HEVC',
+            title: 'It.Chapter.Two.2019.2160p.10bit.HEVC.BluRay.mkv',
+            kind: 'direct',
+            url: 'https://r2.example.com/It.Chapter.Two.2019.2160p.HEVC.10bit.mkv',
+            qualityScore: 2160,
+            qualityBadge: '4K UHD',
+            sizeBytes: 18 * 1024 * 1024 * 1024,
+          },
+          {
+            id: 'mobile-1080p-mp4',
+            addonId: 'pengu',
+            addonName: 'PenguPlay',
+            name: 'PenguPlay 1080p MP4',
+            title: 'It.Chapter.Two.2019.1080p.BluRay.x264.Dual-Audio.mp4',
+            kind: 'direct',
+            url: 'https://pengu.uk/play/client-ip-route/tt7349950',
+            qualityScore: 1080,
+            qualityBadge: '1080p FHD',
+            audioScore: 1,
+            isMultiAudio: true,
+            sizeBytes: 2.2 * 1024 * 1024 * 1024,
+          },
+          {
+            id: 'wrong-movie-redirect',
+            addonId: '1click',
+            addonName: '1ClickStream',
+            name: '1Click 4KHDHub',
+            title: 'It Chapter Two 2019 4K',
+            kind: 'direct',
+            url: 'https://hub.example.com/file/999',
+            qualityScore: 2160,
+            qualityBadge: '4K UHD',
+            sizeBytes: 8 * 1024 * 1024 * 1024,
+          },
+        ],
+        'test-token',
+        {
+          forceFresh: true,
+          mobileNetwork: true,
+          mediaType: 'movie',
+          videoId: 'tt7349950',
+          mediaItem: itChapterTwo,
+        },
+      );
+
+      // Wrong-movie 302 redirect dropped!
+      expect(rankedMobile.some((s) => s.id === 'wrong-movie-redirect')).toBe(false);
+      // Mobile winner is the 2.2 GB 1080p H.264 MP4 (isTopResponsive: true) AND its PenguPlay URL was NOT overwritten by Render's datacenter token!
+      const mobileWinner = rankedMobile.find((s) => s.isTopResponsive);
+      expect(mobileWinner?.id).toBe('mobile-1080p-mp4');
+      expect(mobileWinner?.resolvedDirectUrl).toBe(
+        'https://pengu.uk/play/client-ip-route/tt7349950',
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    // 6. Plain-English UI badge formatters & Plays from Start compatibility
+    expect(formatUserFriendlyQualityBadge('4K UHD')).toBe('4K Ultra HD');
+    expect(formatUserFriendlyQualityBadge('1080p FHD')).toBe('1080p Full HD');
+    expect(formatUserFriendlyQualityBadge('HD Remux')).toBe('Original HD');
+    expect(formatUserFriendlyServerStatus('No Seek · 200')).toBe('Plays from Start');
+    expect(formatUserFriendlyServerStatus('240ms', 240)).toBe('Fast');
+    expect(formatUserFriendlyServerStatus('1100ms', 1100)).toBe('Good');
+    expect(formatUserFriendlyServerStatus('Slow / Timeout')).toBe('Slow');
+    expect(formatUserFriendlyAudioSpec('eac3', '5.1')).toBe('Surround 5.1');
+    expect(isNoSeekStream({ serverStatusBadge: 'Plays from Start' })).toBe(true);
   });
 });

@@ -1191,8 +1191,8 @@ describe('Strix-Style E2E & Security Audit Suite', () => {
     expect(cinemaPlayerTsx).toContain('selectedStreamRowRef');
     expect(cinemaPlayerTsx).toContain('scrollIntoView');
     expect(cinemaPlayerTsx).toContain("block: 'center'");
-    expect(cinemaPlayerTsx).toContain('HIN · #1');
-    expect(cinemaPlayerTsx).toContain('ENG · #2');
+    expect(cinemaPlayerTsx).toContain('HINDI');
+    expect(cinemaPlayerTsx).toContain('ENGLISH');
 
     expect(getStreamProviderGroupRank({ addonId: 'pengu', addonName: 'PenguPlay' })).toBeLessThan(
       getStreamProviderGroupRank({ addonId: 'hdhub', addonName: 'HdHub' }),

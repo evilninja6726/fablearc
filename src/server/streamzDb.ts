@@ -177,7 +177,7 @@ export interface DbStorageEfficiencyReport {
 const DEFAULT_STREAMING_CFG_COMPACT = 'nfx,hbm,dnp,amp,atp::US:1:0:US';
 const AUTHENTICATED_PENGUPLAY_URL =
   process.env.STREAMZ_PENGUPLAY_MANIFEST_URL ||
-  'https://pengu.uk/%7B%22auth_token%22%3A%22jBIrOxA27mMz_WvoR_ZCAMR72uZegRCgWJzw9P0IIUQ%22%7D/manifest.json';
+  'https://pengu.uk/%7B%22auth_token%22%3A%22DOWPTWfql0KJmZHS0e6zrv62J9YhM97xgAcKG17oobY%22%7D/manifest.json';
 
 /**
  * Production Cloud PostgreSQL (Neon / Supabase Free Tier) & Turso (LibSQL) Schema DDL

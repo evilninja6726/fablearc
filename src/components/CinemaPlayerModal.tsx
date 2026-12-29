@@ -43,12 +43,18 @@ import {
   applyCachedServerHealth,
   buildTranscodedStreamUrl,
   canBrowserPlayAudioCodecNatively,
+  doesResolvedUrlExplicitlyMismatchMedia,
   fetchStreamsFromAddons,
   fetchSubtitlesFromAddons,
+  formatUserFriendlyAudioSpec,
+  formatUserFriendlyQualityBadge,
+  formatUserFriendlyServerStatus,
   getAudioTrackLanguagePriority,
   getCachedMediaProbe,
   getStreamProviderCategory,
   InstalledAddon,
+  isIpBoundStreamUrl,
+  isMobileOrCellularNetwork,
   isNoSeekStream,
   isOfflineStream,
   markStreamNoSeekInCache,
@@ -778,6 +784,8 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
             ? playableCandidates
             : orderedAfterCurrent;
       if (pool.length === 0) {
+        setIsBuffering(false);
+        setIsPlaying(false);
         setFailoverToast('No alternative stream available to switch to.');
         return;
       }
@@ -812,7 +820,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
         streamStartOffsetRef.current = resumeAtSec;
         currentTimeRef.current = resumeAtSec;
         setFailoverToast(
-          `${reason} — Switched to ${nextStream.qualityBadge || 'Next Stream'} (${nextStream.addonName} · ${nextStream.name}) at ${formatTimecode(resumeAtSec)}`,
+          `${reason} — Switched to ${formatUserFriendlyQualityBadge(nextStream.qualityBadge, nextStream.kind)} (${nextStream.addonName} · ${nextStream.name}) at ${formatTimecode(resumeAtSec)}`,
         );
         setStreamStartOffsetSec(resumeAtSec);
         setCurrentTimeSec(resumeAtSec);
@@ -986,7 +994,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
             Boolean(s.url) &&
             (forceFresh || !s.serverStatusBadge),
         )
-        .slice(0, 18);
+        .slice(0, 8);
       if (topUnpinged.length === 0) return;
       const metricsMap = await pingStreamBatch(topUnpinged, undefined, { forceFresh });
       if (cancelled) return;
@@ -997,9 +1005,28 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
               .map((s) => {
                 const m = metricsMap.get(s.id);
                 if (!m) return s;
+                if (
+                  doesResolvedUrlExplicitlyMismatchMedia(
+                    m.resolvedUrl,
+                    media.type,
+                    activeVideoId,
+                    media,
+                  )
+                ) {
+                  markStreamOfflineInCache(s.url);
+                  return {
+                    ...s,
+                    unreachable: true,
+                    serverStatusBadge: 'Offline',
+                  };
+                }
                 const isSlowTimeout = /^Slow\s*\/\s*Timeout$/i.test(
                   (m.statusBadge || '').trim(),
                 );
+                const ipBound = isIpBoundStreamUrl(s.url);
+                if (ipBound && m.unreachable) {
+                  return { ...s, resolvedDirectUrl: s.url };
+                }
                 return {
                   ...s,
                   ttfbMs: m.ttfbMs,
@@ -1008,7 +1035,9 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                   serverStatusBadge: m.statusBadge,
                   unreachable: isSlowTimeout ? false : Boolean(m.unreachable),
                   supportsByteRange: m.supportsByteRange ?? s.supportsByteRange,
-                  resolvedDirectUrl: m.resolvedUrl || s.resolvedDirectUrl || s.url,
+                  resolvedDirectUrl: ipBound
+                    ? s.url
+                    : m.resolvedUrl || s.resolvedDirectUrl || s.url,
                 };
               })
               .filter((s) => !isOfflineStream(s)),
@@ -1025,7 +1054,12 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     ): Promise<StremioStreamItem[]> => {
       try {
         return await Promise.race([
-          rankStreamsByResponsiveness(candidateList, undefined, { forceFresh }),
+          rankStreamsByResponsiveness(candidateList, undefined, {
+            forceFresh,
+            mediaType: media.type,
+            videoId: activeVideoId,
+            mediaItem: media,
+          }),
           new Promise<StremioStreamItem[]>((resolve) =>
             window.setTimeout(() => resolve(candidateList), timeoutMs),
           ),
@@ -1089,6 +1123,23 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     const pickBestPlayableStream = (
       list: StremioStreamItem[],
     ): StremioStreamItem | null => {
+      const mobileMode = isMobileOrCellularNetwork();
+      const isHealthyCandidateBadge = (s: StremioStreamItem): boolean =>
+        !/^(Slow|HTTP\s*Only|Not\s*Compatible|Offline|Blocked|Unavailable)/i.test(
+          (s.serverStatusBadge || '').trim(),
+        );
+      const isFastHealthyBadge = (s: StremioStreamItem): boolean =>
+        Boolean(s.serverStatusBadge) && isHealthyCandidateBadge(s);
+      const isMobileFriendlyStream = (s: StremioStreamItem): boolean => {
+        if (s.isHls) return true;
+        const q = s.qualityScore ?? 720;
+        const gb = (s.sizeBytes ?? 0) / (1024 * 1024 * 1024);
+        const meta = `${s.name} ${s.title} ${s.url || ''}`.toLowerCase();
+        if (/\b(dv|dolby\s*vision|dovi|remux)\b/i.test(meta)) return false;
+        if (gb > 4.5) return false;
+        return q <= 1080;
+      };
+
       const preferredCat = preferredEpisodeProviderRef.current;
       if (preferredCat) {
         const sameProviderPick =
@@ -1099,7 +1150,17 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
               !s.unreachable &&
               !isNoSeekStream(s) &&
               getStreamProviderCategory(s) === preferredCat &&
-              Boolean(s.serverStatusBadge),
+              (!mobileMode || isMobileFriendlyStream(s)) &&
+              (s.isTopResponsive || isFastHealthyBadge(s)),
+          ) ??
+          list.find(
+            (s) =>
+              s.kind === 'direct' &&
+              !s.isPromo &&
+              !s.unreachable &&
+              !isNoSeekStream(s) &&
+              getStreamProviderCategory(s) === preferredCat &&
+              (!mobileMode || isMobileFriendlyStream(s)),
           ) ??
           list.find(
             (s) =>
@@ -1111,6 +1172,42 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
           );
         if (sameProviderPick) return sameProviderPick;
       }
+
+      // 1. Honor pre-benchmarked zero-buffer winner first!
+      const topWinner = list.find(
+        (s) =>
+          s.kind === 'direct' &&
+          !s.isPromo &&
+          !s.unreachable &&
+          !isNoSeekStream(s) &&
+          s.isTopResponsive,
+      );
+      if (topWinner) return topWinner;
+
+      // 2. On mobile/cellular networks, pick fast 1080p/720p H.264/MP4 or HLS before heavy 4K HEVC files
+      if (mobileMode) {
+        const mobilePick =
+          list.find(
+            (s) =>
+              s.kind === 'direct' &&
+              !s.isPromo &&
+              !s.unreachable &&
+              !isNoSeekStream(s) &&
+              isMobileFriendlyStream(s) &&
+              isFastHealthyBadge(s),
+          ) ??
+          list.find(
+            (s) =>
+              s.kind === 'direct' &&
+              !s.isPromo &&
+              !s.unreachable &&
+              !isNoSeekStream(s) &&
+              isMobileFriendlyStream(s) &&
+              isHealthyCandidateBadge(s),
+          );
+        if (mobilePick) return mobilePick;
+      }
+
       return (
         list.find(
           (s) =>
@@ -1118,7 +1215,15 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
             !s.isPromo &&
             !s.unreachable &&
             !isNoSeekStream(s) &&
-            Boolean(s.serverStatusBadge),
+            isFastHealthyBadge(s),
+        ) ??
+        list.find(
+          (s) =>
+            s.kind === 'direct' &&
+            !s.isPromo &&
+            !s.unreachable &&
+            !isNoSeekStream(s) &&
+            isHealthyCandidateBadge(s),
         ) ??
         list.find(
           (s) =>
@@ -1189,7 +1294,11 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
           (prev) => prev ?? effectiveInitialStream ?? pickBestPlayableStream(orderedInitial),
         );
         if (!hasRankedWinner) {
-          rankStreamsByResponsiveness(orderedInitial)
+          rankStreamsByResponsiveness(orderedInitial, undefined, {
+            mediaType: media.type,
+            videoId: activeVideoId,
+            mediaItem: media,
+          })
             .then((ranked) => {
               if (cancelled || ranked.length === 0) return;
               setStreams((prev) =>
@@ -1274,6 +1383,9 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
 
         rankStreamsByResponsiveness(sorted, undefined, {
           forceFresh: isManualFreshRecheck,
+          mediaType: media.type,
+          videoId: activeVideoId,
+          mediaItem: media,
         })
           .then((ranked) => {
             if (cancelled || ranked.length === 0) return;
@@ -1608,6 +1720,14 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
   const activeStreamUrl = activeStream?.url ?? '';
   const activeStreamKind = activeStream?.kind ?? '';
   const activeStreamIsHls = Boolean(activeStream?.isHls);
+  const attachVideoRef = useCallback((el: HTMLVideoElement | null) => {
+    videoRef.current = el;
+    if (el && el.getAttribute('referrerpolicy') !== 'no-referrer') {
+      el.setAttribute('referrerpolicy', 'no-referrer');
+    }
+  }, []);
+  const latestMediaContextRef = useRef({ media, activeVideoId });
+  latestMediaContextRef.current = { media, activeVideoId };
 
   useEffect(() => {
     const currentStream = activeStreamRef.current;
@@ -1626,11 +1746,26 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     }
 
     const streamUrl = currentStream.url;
+    const ipBoundStream = isIpBoundStreamUrl(streamUrl);
     const preResolvedCdn =
+      !ipBoundStream &&
       currentStream.resolvedDirectUrl &&
       /^https?:\/\//i.test(currentStream.resolvedDirectUrl)
         ? currentStream.resolvedDirectUrl
         : streamUrl;
+
+    // Immediately skip plain HTTP streams on HTTPS pages so 0.00 MB of video bytes ever flow through Render
+    if (
+      typeof window !== 'undefined' &&
+      window.location?.protocol === 'https:' &&
+      preResolvedCdn.toLowerCase().startsWith('http://')
+    ) {
+      setProbingAudio(false);
+      setProbedStreamUrl(null);
+      switchToNextStreamRef.current('Skipped incompatible HTTP server');
+      return;
+    }
+
     setResolvedDirectUrl(preResolvedCdn);
 
     const isM3u8 =
@@ -1651,32 +1786,63 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     }
 
     const applyProbeDecision = (probe: MediaProbeResponse | null) => {
-      const targetCdnUrl =
+      const { media: liveMedia, activeVideoId: liveVideoId } =
+        latestMediaContextRef.current;
+      const rawProbeResolved =
         probe?.resolvedUrl && /^https?:\/\//i.test(probe.resolvedUrl)
           ? probe.resolvedUrl
           : preResolvedCdn;
 
-      // 1. Auto-skip dead (404 / 451 / signin.mp4) upstream servers immediately before mounting <video>/<audio>
-      // Never auto-skip an explicitly user-clicked stream just because FFmpeg probe timed out with empty tracks when !probe.unreachable
+      // Drop upstream 302 redirects whose filename explicitly identifies a different movie/year (e.g. Ray.Gunn.2026 for It Chapter Two 2019)
       if (
-        probe?.unreachable ||
-        /\/signin\.mp4(\?|$)/i.test(targetCdnUrl) ||
-        (!userClickedQualityRowRef.current &&
-          probe &&
-          probe.durationSec === 0 &&
-          probe.audioTracks.length === 0)
+        doesResolvedUrlExplicitlyMismatchMedia(
+          rawProbeResolved,
+          liveMedia.type,
+          liveVideoId,
+          liveMedia,
+        )
+      ) {
+        markStreamOfflineInCache(streamUrl);
+        switchToNextStreamRef.current('Switched server (wrong title file detected)');
+        return;
+      }
+
+      const alreadyPlayingLocally =
+        currentStream.kind === 'direct' &&
+        (hasStartedPlaybackRef.current ||
+          Boolean(
+            videoRef.current &&
+              videoRef.current.currentSrc &&
+              videoRef.current.currentTime > 0.15 &&
+              !videoRef.current.error,
+          ));
+
+      // Never overwrite client-IP-bound URLs or reload an actively playing <video> element with Render's US datacenter resolvedUrl
+      const targetCdnUrl =
+        ipBoundStream || alreadyPlayingLocally ? preResolvedCdn : rawProbeResolved;
+
+      // 1. Auto-skip dead (404 / 451 / signin.mp4) upstream servers ONLY if <video> has NOT already started playing from the viewer's own IP!
+      if (
+        /\/signin\.mp4(\?|$)/i.test(rawProbeResolved) ||
+        (!alreadyPlayingLocally &&
+          !ipBoundStream &&
+          (probe?.unreachable ||
+            (!userClickedQualityRowRef.current &&
+              probe &&
+              probe.durationSec === 0 &&
+              probe.audioTracks.length === 0)))
       ) {
         switchToNextStreamRef.current('Server offline or file removed');
         return;
       }
 
-      // 2. Auto-skip plain HTTP servers (e.g. http://usa7-as04.shegu.net) on HTTPS pages so we never proxy 20 GB video through Render
+      // 2. Auto-skip plain HTTP servers (e.g. http://usa7-as04.shegu.net) on HTTPS pages so we never proxy video through Render
       const isInsecureHttpCdn =
         typeof window !== 'undefined' &&
         window.location?.protocol === 'https:' &&
-        targetCdnUrl.startsWith('http://');
-      if (isInsecureHttpCdn) {
-        switchToNextStreamRef.current('Skipped insecure HTTP server');
+        rawProbeResolved.startsWith('http://');
+      if (isInsecureHttpCdn && !alreadyPlayingLocally) {
+        switchToNextStreamRef.current('Skipped incompatible HTTP server');
         return;
       }
 
@@ -1706,7 +1872,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
             ),
           ),
         );
-        if (!userClickedQualityRowRef.current && hasSeekableDirectFallbackRef.current) {
+        if (!userClickedQualityRowRef.current && hasSeekableDirectFallbackRef.current && !alreadyPlayingLocally) {
           switchToNextStreamRef.current('Switched to seekable server', {
             keepCurrentInList: true,
           });
@@ -1715,7 +1881,9 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       }
 
       warmBrowserCdnConnection(targetCdnUrl);
-      setResolvedDirectUrl(targetCdnUrl);
+      if (!alreadyPlayingLocally) {
+        setResolvedDirectUrl(targetCdnUrl);
+      }
 
       let shouldUseFfmpeg = false;
       if (probe) {
@@ -1755,7 +1923,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
         setStreamStartOffsetSec(0);
         setCurrentTimeSec(0);
         if (requestedPos > 15) {
-          setFailoverToast('Playing from 00:00 (this stream does not support seeking)');
+          setFailoverToast('Playing from 00:00 (this stream plays from the beginning)');
         }
         if (videoRef.current && videoRef.current.paused && !userPausedRef.current) {
           videoRef.current.play().catch(() => {});
@@ -1766,7 +1934,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
           0,
           Math.floor(
             Math.max(
-              video && video.currentTime > 1 ? video.currentTime : 0,
+              video && video.currentTime > 0.25 ? video.currentTime : 0,
               intendedPositionSecRef.current,
               streamStartOffsetRef.current,
             ),
@@ -1776,6 +1944,14 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
           streamStartOffsetRef.current = liveSec;
           setStreamStartOffsetSec(liveSec);
         }
+        if (alreadyPlayingLocally && video && !video.paused) {
+          const track0 = probe?.audioTracks.find((t) => t.audioIndex === 0);
+          if (track0 && canBrowserPlayAudioCodecNatively(track0.codec)) {
+            isAudioHotSwappingRef.current = true;
+          } else {
+            video.pause();
+          }
+        }
       }
       setUseFfmpegAudioEngine(shouldUseFfmpeg);
       setProbingAudio(false);
@@ -1783,26 +1959,21 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     };
 
     // Layer 3 (Synchronous Probe Fast-Path):
-    // If the Details Page or rankStreamsByResponsiveness already pre-warmed `/api/media-probe` for this server,
-    // apply the cached probe synchronously in 0ms without waiting for an async fetch tick!
     const cachedProbe =
-      getCachedMediaProbe(streamUrl) ?? getCachedMediaProbe(preResolvedCdn);
+      getCachedMediaProbe(streamUrl) ??
+      (!ipBoundStream ? getCachedMediaProbe(preResolvedCdn) : null);
     if (cachedProbe) {
       applyProbeDecision(cachedProbe);
       return;
     }
 
-    // Optimistic Direct-Play Fast-Path (Nuvio Android style):
-    // If the stream URL is already an HTTPS direct CDN link (and not an unresolved /resolve/ or /dl.php wrapper or a No-Seek HTTP-200 stream),
-    // start loading <video> immediately in 0ms while /api/media-probe inspects audio tracks in parallel!
-    const isDirectHttpsReady =
-      !isNoSeekStream(currentStream) &&
-      preResolvedCdn.toLowerCase().startsWith('https://') &&
-      !/\/resolve\/|\/dl\.php\?/i.test(preResolvedCdn);
-
+    // Nuvio-Style 0ms Direct Client-IP Mount:
+    // Mount <video referrerPolicy="no-referrer"> immediately in 0ms for ALL HTTPS direct streams
+    // so mobile/cellular playback never stalls waiting on a Render backend round-trip or cold start!
+    const isHttpsReady = preResolvedCdn.toLowerCase().startsWith('https://');
     const isSameStreamRefreshInit = lastAutoAudioStreamIdRef.current === activeStreamId;
     setUseFfmpegAudioEngine(false);
-    setProbedStreamUrl(isDirectHttpsReady ? streamUrl : null);
+    setProbedStreamUrl(isHttpsReady ? streamUrl : null);
     let cancelled = false;
     setProbingAudio(true);
     setProbedAudioTracks([]);
@@ -1810,12 +1981,22 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       setSelectedAudioTrackIndex(0);
     }
 
+    // Clear the UI probing indicator after 6.5s so a sleeping Render instance never stalls the audio badge,
+    // while keeping the probe promise alive to populate audio tracks / EAC3 split-audio if it finishes later!
+    const probeUiTimeoutId = window.setTimeout(() => {
+      if (!cancelled) {
+        setProbingAudio(false);
+      }
+    }, 6500);
+
     probeMediaStream(streamUrl)
       .then((probe) => {
+        window.clearTimeout(probeUiTimeoutId);
         if (cancelled) return;
         applyProbeDecision(probe);
       })
       .catch(() => {
+        window.clearTimeout(probeUiTimeoutId);
         if (!cancelled) {
           setProbingAudio(false);
           setProbedStreamUrl(streamUrl);
@@ -1824,6 +2005,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
 
     return () => {
       cancelled = true;
+      window.clearTimeout(probeUiTimeoutId);
     };
   }, [activeStreamId, activeStreamKind, activeStreamUrl, streamRefreshNonce]);
 
@@ -1974,14 +2156,18 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
       return;
     }
 
-    const effectivePreviewUrl = resolvedDirectUrl || activeStream.resolvedDirectUrl || activeStream.url;
+    const isProbeSyncedForCurrentStream = probedStreamUrl === activeStream.url;
+    const effectivePreviewUrl =
+      (isProbeSyncedForCurrentStream ? resolvedDirectUrl : null) ||
+      activeStream.resolvedDirectUrl ||
+      activeStream.url;
     const isM3u8Playlist =
       activeStream.isHls ||
       /\.m3u8(\?|$)/i.test(activeStream.url) ||
       /\.m3u8(\?|$)/i.test(effectivePreviewUrl);
 
-    // Wait for /api/media-probe to finish unwrapping the CDN URL & selecting the audio track before opening the stream
-    if (!isM3u8Playlist && probedStreamUrl !== activeStream.url) {
+    // Wait for initial stream probe gate (0ms for HTTPS direct streams) before opening <video>
+    if (probedStreamUrl !== activeStream.url && !isM3u8Playlist) {
       setIsBuffering(true);
       resetFailoverCountdown();
       return;
@@ -1990,7 +2176,10 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
     let effectCancelled = false;
     let cleanupHotSwap: (() => void) | null = null;
     let cleanupLoadedMeta: (() => void) | null = null;
-    const effectiveCdnUrl = resolvedDirectUrl || activeStream.resolvedDirectUrl || activeStream.url;
+    const effectiveCdnUrl =
+      (isProbeSyncedForCurrentStream ? resolvedDirectUrl : null) ||
+      activeStream.resolvedDirectUrl ||
+      activeStream.url;
     const targetInitialSec = Math.max(
       0,
       Math.floor(
@@ -2039,11 +2228,11 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
           audioIndex: idx,
           streamIndex: idx,
           langCode: ht.lang || 'und',
-          langName: ht.name || ht.lang || `Track #${idx + 1}`,
+          langName: ht.name || ht.lang || `Audio ${idx + 1}`,
           codec: 'AAC/HLS',
           channels: 'Stereo',
           title: ht.name,
-          label: ht.name || `Track #${idx + 1}`,
+          label: ht.name || `Audio ${idx + 1}`,
         }));
         const sortedHlsTracks = sortAudioTracksByLanguagePriority(mapped);
         setProbedAudioTracks(sortedHlsTracks);
@@ -4926,13 +5115,22 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
             if (isAudioHotSwappingRef.current) {
               isAudioHotSwappingRef.current = false;
             }
+            if (useFfmpegAudioEngine) {
+              setUseFfmpegAudioEngine(false);
+              if (videoRef.current) {
+                videoRef.current.muted = isMutedRef.current;
+                if (videoRef.current.paused && !userPausedRef.current) {
+                  videoRef.current.play().catch(() => {});
+                }
+              }
+            }
           }}
         />
 
         {activeStream?.kind === 'direct' && activeStream.url && (
           <>
             <video
-              ref={videoRef}
+              ref={attachVideoRef}
               className={`player-video-element fit-${aspectMode}`}
               style={{
                 filter: brightness !== 1 ? `brightness(${brightness})` : undefined,
@@ -5255,7 +5453,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
               </span>
               {activeStream && (
                 <strong className="buffer-stream-title">
-                  {activeStream.qualityBadge || 'HD'} · {activeStream.addonName} ({activeStream.name})
+                  {formatUserFriendlyQualityBadge(activeStream.qualityBadge, activeStream.kind)} · {activeStream.addonName} ({activeStream.name})
                 </strong>
               )}
               {activeStream?.kind === 'direct' && streams.length > 1 && (
@@ -5304,11 +5502,11 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
           <div className="pause-dossier-overlay" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
               <span className="multi-audio-badge">
-                {activeStream.serverStatusBadge || 'P2P Swarm'}
+                {formatUserFriendlyServerStatus(activeStream.serverStatusBadge) || 'External Torrent App'}
               </span>
               {activeStream.qualityBadge && (
                 <span className="quality-tier-badge tier-4k">
-                  {activeStream.qualityBadge}
+                  {formatUserFriendlyQualityBadge(activeStream.qualityBadge, activeStream.kind)}
                 </span>
               )}
               {activeStream.audioBadge && (
@@ -5335,6 +5533,8 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                       streams.find((s) => s.kind === 'direct' && s.isTopResponsive && !s.unreachable) ||
                       streams.find((s) => s.kind === 'direct' && !s.unreachable);
                     if (fastestDirect) {
+                      directVideoLoadedUrlRef.current = null;
+                      setHasStartedPlayback(false);
                       setActiveStream(fastestDirect);
                     }
                   }}
@@ -5350,7 +5550,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                 style={{ textDecoration: 'none' }}
               >
                 <ExternalLink size={16} />
-                <span>Open Magnet</span>
+                <span>Open in Torrent App</span>
               </a>
 
               <button
@@ -5362,7 +5562,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                 }}
               >
                 {copiedMagnet ? <Check size={16} /> : <Copy size={16} />}
-                <span>{copiedMagnet ? 'Copied Magnet' : 'Copy Magnet'}</span>
+                <span>{copiedMagnet ? 'Link Copied' : 'Copy Torrent Link'}</span>
               </button>
 
               <button
@@ -5528,7 +5728,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                     <Layers size={16} />
                     <span>
                       Video Quality &amp; Servers ({streams.length})
-                      {loadingMoreProviders ? ' · Loading more providers…' : ''}
+                      {loadingMoreProviders ? ' · Finding more servers…' : ''}
                     </span>
                   </>
                 )}
@@ -5584,9 +5784,9 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                       setSelectedProviderCategory('all');
                       forceFreshServerRecheckRef.current = true;
                       setServerRecheckNonce((n) => n + 1);
-                      setFailoverToast('Resetting & re-checking all servers…');
+                      setFailoverToast('Refreshing all servers…');
                     }}
-                    title="Clear cached server checks and re-fetch & test all servers from scratch"
+                    title="Refresh and re-check all servers from scratch"
                   >
                     <RefreshCw
                       size={12}
@@ -5595,7 +5795,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                     />
                     {loadingStreams || loadingMoreProviders
                       ? 'Checking…'
-                      : 'Reset Server Check'}
+                      : 'Refresh Servers'}
                   </button>
                 )}
                 <button
@@ -5704,18 +5904,18 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                           <div className="popover-option-main">
                             <div className="popover-option-title-line">
                               <span className={`quality-tier-badge ${tierClass}`}>
-                                {stream.qualityBadge || stream.kind.toUpperCase()}
+                                {formatUserFriendlyQualityBadge(stream.qualityBadge, stream.kind)}
                               </span>
                               {stream.audioBadge && (
                                 <span className="multi-audio-badge">
                                   {stream.audioBadge}
                                 </span>
                               )}
-                              {stream.serverStatusBadge && (
+                              {formatUserFriendlyServerStatus(stream.serverStatusBadge, stream.ttfbMs) && (
                                 <span
                                   className={`server-ping-badge mono ${stream.unreachable ? 'offline' : 'online'}`}
                                 >
-                                  {stream.serverStatusBadge}
+                                  {formatUserFriendlyServerStatus(stream.serverStatusBadge, stream.ttfbMs)}
                                 </span>
                               )}
                               <strong>{stream.name}</strong>
@@ -5801,20 +6001,20 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                             <div className="popover-option-title-line">
                               <span className={`quality-tier-badge ${badgeTier}`}>
                                 {langPrio === 0
-                                  ? 'HIN · #1'
+                                  ? 'HINDI'
                                   : langPrio === 1
-                                    ? 'ENG · #2'
+                                    ? 'ENGLISH'
                                     : track.langCode.toUpperCase()}
                               </span>
                               <strong>
-                                {track.langName} (Track #{track.audioIndex + 1})
+                                {track.langName} (Audio {track.audioIndex + 1})
                               </strong>
                               <span className="mono size-pill">
-                                {track.codec} · {track.channels}
+                                {formatUserFriendlyAudioSpec(track.codec, track.channels)}
                               </span>
                             </div>
                             <span className="popover-option-sub">
-                              {track.title ? `${track.title} · ` : ''}Clear Stereo Audio
+                              {track.title ? `${track.title} · ` : ''}Clear Voice &amp; Sound
                             </span>
                           </div>
                           {isSelected && <Check size={16} className="selected-check" />}
@@ -5824,10 +6024,10 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                   ) : (
                     <div className="popover-grid-options">
                       {[
-                        { idx: 0, label: 'Track #1 (Hindi / Default)' },
-                        { idx: 1, label: 'Track #2 (English / Dual)' },
-                        { idx: 2, label: 'Track #3 (Multi-Audio)' },
-                        { idx: 3, label: 'Track #4 (Alternate)' },
+                        { idx: 0, label: 'Audio 1 (Hindi / Main)' },
+                        { idx: 1, label: 'Audio 2 (English / Second)' },
+                        { idx: 2, label: 'Audio 3 (Other Language)' },
+                        { idx: 3, label: 'Audio 4 (Alternate)' },
                       ].map(({ idx, label }) => (
                         <button
                           key={idx}
@@ -5852,7 +6052,7 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
                 <label className="drawer-control-row" style={{ cursor: 'pointer' }}>
                   <span>
                     <Sparkles size={13} style={{ marginRight: 6, color: '#F5B041' }} />
-                    Enhanced Audio Compatibility (Recommended)
+                    Fix Missing Voice / Audio (Recommended)
                   </span>
                   <input
                     type="checkbox"
@@ -5922,7 +6122,12 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
 
                 <div className="subtitle-quick-controls">
                   <div className="drawer-control-row">
-                    <span>Timing: {subStyle.delayMs}ms</span>
+                    <span>
+                      Subtitle Sync:{' '}
+                      {subStyle.delayMs === 0
+                        ? 'On Time'
+                        : `${subStyle.delayMs > 0 ? '+' : ''}${(subStyle.delayMs / 1000).toFixed(2)}s`}
+                    </span>
                     <div className="button-strip compact">
                       <button
                         type="button"
@@ -6375,7 +6580,10 @@ export const CinemaPlayerModal: React.FC<CinemaPlayerModalProps> = ({
             >
               <Layers size={15} />
               <span>
-                {activeStream?.qualityBadge || 'Quality'} · {streams.length}
+                {activeStream?.qualityBadge
+                  ? formatUserFriendlyQualityBadge(activeStream.qualityBadge, activeStream.kind)
+                  : 'Quality'}{' '}
+                · {streams.length}
               </span>
               <ChevronUp size={13} className="chevron-icon" />
             </button>
